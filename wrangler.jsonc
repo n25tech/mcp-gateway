@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mcp-gateway",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-11-17",
+  "observability": { "enabled": true },
+  "assets": {
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/.well-known/*", "/privacy", "/terms"]
+  },
+  "routes": [
+    { "pattern": "mcpgw.n25tech.com", "custom_domain": true }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "mcpgw",
+      "database_id": "7312501c-5291-4729-a3ba-773f3d66a4ac",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "ratelimits": [
+    { "name": "AUTH_LIMITER", "namespace_id": "5101", "simple": { "limit": 20, "period": 60 } },
+    { "name": "WRITE_LIMITER", "namespace_id": "5102", "simple": { "limit": 60, "period": 60 } },
+    { "name": "MCP_LIMITER", "namespace_id": "5103", "simple": { "limit": 120, "period": 60 } }
+  ],
+  "vars": {
+    "APP_HOST": "mcpgw.n25tech.com"
+  }
+}

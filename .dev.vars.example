@@ -1,0 +1,6 @@
+# Local Cloudflare Worker secrets (copy to .dev.vars for local dev)
+GOOGLE_CLIENT_ID=your-google-client-id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your-google-client-secret
+# Random secret used to encrypt upstream MCP credentials at rest (AES-256-GCM)
+# Generate with: openssl rand -base64 32
+ENCRYPTION_KEY=local-dev-encryption-key-replace-in-prod
