@@ -1,12 +1,24 @@
 import type { Context } from "hono";
-import { bytesToBase64Url, sha256Base64Url, timingSafeEqual } from "./lib/crypto";
+import { bytesToBase64Url, timingSafeEqual } from "./lib/crypto";
+import { verifyN25Jwt } from "./lib/jwt-verify";
 import type { AuthUser, Env } from "./types";
 
-export const SESSION_COOKIE_NAME = "mcpgw_session";
-export const OAUTH_STATE_COOKIE_NAME = "mcpgw_oauth_state";
-const SESSION_TTL_DAYS = 30;
+export const ACCESS_COOKIE_NAME = "mcpgw_access";
+export const REFRESH_COOKIE_NAME = "mcpgw_refresh";
+export const PKCE_COOKIE_NAME = "mcpgw_pkce";
+
+const ACCESS_COOKIE_MAX_AGE_SEC = 30 * 60; // 30 minutes
+const REFRESH_COOKIE_MAX_AGE_SEC = 30 * 86400; // 30 days
 
 export { timingSafeEqual };
+
+export function getAuthIssuer(env: Env | undefined): string {
+  return (env?.AUTH_ISSUER || "https://auth.n25tech.com").replace(/\/+$/, "");
+}
+
+export function getAuthClientId(env: Env | undefined): string {
+  return env?.AUTH_CLIENT_ID || "mcpgw-web";
+}
 
 export function generateRandomToken(byteLength = 32): string {
   const bytes = new Uint8Array(byteLength);
@@ -57,10 +69,6 @@ export function formatCookie(
   return parts.join("; ");
 }
 
-export function isAuthConfigured(env: Env): boolean {
-  return Boolean(env.DB && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET);
-}
-
 export function isHttpsRequest(req: Request): boolean {
   return new URL(req.url).protocol === "https:";
 }
@@ -85,97 +93,146 @@ export function verifySameOrigin(req: Request): boolean {
   return true;
 }
 
-export async function createSessionForUser(
-  env: Env,
-  user: AuthUser,
-): Promise<{ token: string; expiresAt: string }> {
-  if (!env.DB) throw new Error("D1 database binding missing");
-  const now = new Date();
-  const expires = new Date(now.getTime() + SESSION_TTL_DAYS * 86400 * 1000);
-  const token = generateRandomToken(32);
-  const tokenHash = await sha256Base64Url(token);
-
-  await env.DB.prepare(
-    `INSERT INTO users (id, email, name, avatar_url, created_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       email = excluded.email,
-       name = excluded.name,
-       avatar_url = excluded.avatar_url`,
-  )
-    .bind(
-      user.id,
-      user.email.toLowerCase(),
-      user.name,
-      user.avatarUrl ?? null,
-      now.toISOString(),
-    )
-    .run();
-
-  await env.DB.prepare(
-    `INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
-     VALUES (?, ?, ?, ?)`,
-  )
-    .bind(tokenHash, user.id, expires.toISOString(), now.toISOString())
-    .run();
-
-  return { token, expiresAt: expires.toISOString() };
+export function setAuthCookies(
+  c: Context<{ Bindings: Env }>,
+  {
+    accessToken,
+    refreshToken,
+    expiresIn,
+  }: { accessToken: string; refreshToken?: string; expiresIn?: number },
+) {
+  const secure = isHttpsRequest(c.req.raw);
+  c.header(
+    "Set-Cookie",
+    formatCookie(ACCESS_COOKIE_NAME, accessToken, {
+      maxAgeSec: expiresIn ?? ACCESS_COOKIE_MAX_AGE_SEC,
+      secure,
+      httpOnly: true,
+      sameSite: "Lax",
+    }),
+    { append: true },
+  );
+  if (refreshToken) {
+    c.header(
+      "Set-Cookie",
+      formatCookie(REFRESH_COOKIE_NAME, refreshToken, {
+        maxAgeSec: REFRESH_COOKIE_MAX_AGE_SEC,
+        secure,
+        httpOnly: true,
+        sameSite: "Lax",
+      }),
+      { append: true },
+    );
+  }
 }
 
+export function clearAuthCookies(c: Context<{ Bindings: Env }>) {
+  const secure = isHttpsRequest(c.req.raw);
+  c.header(
+    "Set-Cookie",
+    formatCookie(ACCESS_COOKIE_NAME, "", {
+      maxAgeSec: 0,
+      secure,
+      httpOnly: true,
+      sameSite: "Lax",
+    }),
+    { append: true },
+  );
+  c.header(
+    "Set-Cookie",
+    formatCookie(REFRESH_COOKIE_NAME, "", {
+      maxAgeSec: 0,
+      secure,
+      httpOnly: true,
+      sameSite: "Lax",
+    }),
+    { append: true },
+  );
+}
+
+/**
+ * Verifies the user's host-only HttpOnly ES256 JWT cookie (`mcpgw_access`) against auth.n25tech.com JWKS.
+ * If expired/missing and `mcpgw_refresh` is present, transparently refreshes and rotates cookies.
+ */
 export async function getAuthenticatedUser(
   c: Context<{ Bindings: Env }>,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<AuthUser | null> {
-  const db = c.env?.DB;
-  if (!db) return null;
+  const issuer = getAuthIssuer(c.env);
+  const clientId = getAuthClientId(c.env);
+  const origin = new URL(c.req.url).origin;
   const cookies = parseCookieHeader(c.req.header("Cookie"));
-  const token = cookies[SESSION_COOKIE_NAME];
-  if (!token) return null;
 
-  const tokenHash = await sha256Base64Url(token);
-  const row = await db
-    .prepare(
-      `SELECT u.id, u.email, u.name, u.avatar_url, s.expires_at
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`,
-    )
-    .bind(tokenHash)
-    .first<{
-      id: string;
-      email: string;
-      name: string;
-      avatar_url: string | null;
-      expires_at: string;
-    }>();
-
-  if (!row) return null;
-  if (Date.parse(row.expires_at) <= Date.now()) {
-    await db
-      .prepare("DELETE FROM sessions WHERE token_hash = ?")
-      .bind(tokenHash)
-      .run();
-    return null;
+  const accessToken = cookies[ACCESS_COOKIE_NAME];
+  if (accessToken) {
+    const verified = await verifyN25Jwt(accessToken, {
+      issuer,
+      expectedAudience: origin,
+      fetchImpl,
+    });
+    if (verified) {
+      return {
+        id: verified.userId,
+        email: verified.email,
+        name: verified.name,
+        avatarUrl: verified.avatarUrl,
+      };
+    }
   }
 
-  return {
-    id: row.id,
-    email: row.email,
-    name: row.name,
-    avatarUrl: row.avatar_url ?? undefined,
-  };
-}
+  // Silent refresh using host-only refresh cookie
+  const refreshToken = cookies[REFRESH_COOKIE_NAME];
+  if (!refreshToken) return null;
 
-export async function revokeSession(
-  c: Context<{ Bindings: Env }>,
-): Promise<void> {
-  const db = c.env?.DB;
-  if (!db) return;
-  const cookies = parseCookieHeader(c.req.header("Cookie"));
-  const token = cookies[SESSION_COOKIE_NAME];
-  if (!token) return;
-  const tokenHash = await sha256Base64Url(token);
-  await db
-    .prepare("DELETE FROM sessions WHERE token_hash = ?")
-    .bind(tokenHash)
-    .run();
+  try {
+    const res = await fetchImpl(`${issuer}/oauth/token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: refreshToken,
+        resource: origin,
+      }).toString(),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      clearAuthCookies(c);
+      return null;
+    }
+    const data = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    if (!data.access_token) {
+      clearAuthCookies(c);
+      return null;
+    }
+    const verified = await verifyN25Jwt(data.access_token, {
+      issuer,
+      expectedAudience: origin,
+      fetchImpl,
+    });
+    if (!verified) {
+      clearAuthCookies(c);
+      return null;
+    }
+    setAuthCookies(c, {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token,
+      expiresIn: data.expires_in,
+    });
+    return {
+      id: verified.userId,
+      email: verified.email,
+      name: verified.name,
+      avatarUrl: verified.avatarUrl,
+    };
+  } catch {
+    return null;
+  }
 }

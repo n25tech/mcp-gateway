@@ -1,9 +1,7 @@
 import type {
   AuthUser,
-  PublicToken,
   PublicUpstreamServer,
   RequestLogEntry,
-  TokenScope,
   UpstreamAuthType,
 } from "../shared/types";
 
@@ -41,7 +39,7 @@ async function apiFetch<T>(
 export function fetchAuthMe() {
   return apiFetch<{
     authenticated: boolean;
-    authEnabled: boolean;
+    authIssuer: string;
     user: AuthUser | null;
   }>("/api/auth/me");
 }
@@ -89,16 +87,22 @@ export function updateServer(
     disabledTools?: string[];
   },
 ) {
-  return apiFetch<{ server: PublicUpstreamServer }>(`/api/servers/${encodeURIComponent(id)}`, {
-    method: "PUT",
-    body: JSON.stringify(payload),
-  });
+  return apiFetch<{ server: PublicUpstreamServer }>(
+    `/api/servers/${encodeURIComponent(id)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 export function deleteServer(id: string) {
-  return apiFetch<{ deleted: string }>(`/api/servers/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-  });
+  return apiFetch<{ deleted: string }>(
+    `/api/servers/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+    },
+  );
 }
 
 export function syncServer(id: string) {
@@ -120,28 +124,6 @@ export function restoreDefaults() {
   return apiFetch<{ added: number; servers: PublicUpstreamServer[] }>(
     "/api/servers/restore-defaults",
     { method: "POST" },
-  );
-}
-
-export function fetchTokens() {
-  return apiFetch<{ tokens: PublicToken[] }>("/api/tokens");
-}
-
-export function createAccessToken(payload: {
-  name: string;
-  scopes: TokenScope[];
-  expiresInDays: number;
-}) {
-  return apiFetch<PublicToken & { token: string }>("/api/tokens", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-}
-
-export function revokeAccessToken(id: string) {
-  return apiFetch<{ revoked: string }>(
-    `/api/tokens?id=${encodeURIComponent(id)}`,
-    { method: "DELETE" },
   );
 }
 

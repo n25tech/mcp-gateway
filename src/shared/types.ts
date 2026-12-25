@@ -52,15 +52,6 @@ export interface PublicUpstreamServer {
   updatedAt: number;
 }
 
-export interface PublicToken {
-  id: string;
-  name: string;
-  scopes: TokenScope[];
-  createdAt: number;
-  expiresAt: number | null;
-  lastUsedAt: number | null;
-}
-
 export interface RequestLogEntry {
   id: string;
   serverSlug: string;

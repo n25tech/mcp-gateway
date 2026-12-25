@@ -1,22 +1,17 @@
 import type {
   AuthUser,
-  PublicToken,
   PublicUpstreamServer,
   RequestLogEntry,
-  TokenScope,
   UpstreamAuthType,
 } from "../shared/types";
 import {
-  createAccessToken,
   createServer,
   deleteServer,
   fetchAuthMe,
   fetchLogs,
   fetchServers,
-  fetchTokens,
   logout,
   restoreDefaults,
-  revokeAccessToken,
   startServerOAuth,
   syncServer,
   updateServer,
@@ -27,32 +22,28 @@ type TabId = "servers" | "connect" | "logs";
 
 interface AppState {
   loading: boolean;
-  authEnabled: boolean;
+  authIssuer: string;
   user: AuthUser | null;
   tab: TabId;
   servers: PublicUpstreamServer[];
-  tokens: PublicToken[];
   logs: RequestLogEntry[];
   expandedTools: Set<string>;
   busyServerIds: Set<string>;
   modal: null | { mode: "add" } | { mode: "edit"; server: PublicUpstreamServer };
-  newTokenResult: { token: string; name: string } | null;
   toast: { message: string; kind: "info" | "success" | "error" } | null;
   theme: "dark" | "light";
 }
 
 const state: AppState = {
   loading: true,
-  authEnabled: true,
+  authIssuer: "https://auth.n25tech.com",
   user: null,
   tab: "servers",
   servers: [],
-  tokens: [],
   logs: [],
   expandedTools: new Set(),
   busyServerIds: new Set(),
   modal: null,
-  newTokenResult: null,
   toast: null,
   theme:
     (localStorage.getItem("mcpgw_theme") as "dark" | "light" | null) ||
@@ -114,20 +105,17 @@ async function copyText(text: string, label = "Copied to clipboard") {
 }
 
 async function loadDashboardData() {
-  const [serversRes, tokensRes, logsRes] = await Promise.all([
+  const [serversRes, logsRes] = await Promise.all([
     fetchServers(),
-    fetchTokens(),
     fetchLogs(),
   ]);
   state.servers = serversRes.servers;
-  state.tokens = tokensRes.tokens;
   state.logs = logsRes.logs;
 }
 
 async function init() {
   applyTheme();
 
-  // Check URL flash params from OAuth flows
   const url = new URL(window.location.href);
   const connectedName = url.searchParams.get("oauth_connected");
   const oauthErr = url.searchParams.get("oauth_error");
@@ -141,7 +129,7 @@ async function init() {
 
   try {
     const me = await fetchAuthMe();
-    state.authEnabled = me.authEnabled;
+    state.authIssuer = me.authIssuer || "https://auth.n25tech.com";
     state.user = me.user;
     if (me.authenticated) {
       await loadDashboardData();
@@ -184,28 +172,24 @@ function renderLanding(): string {
       <h1>One MCP URL for all your AI tools.</h1>
       <p>
         Aggregate <strong>Minuet</strong>, <strong>Tonik</strong>, and any other remote Streamable HTTP MCP server
-        behind a single authenticated endpoint. Configure your AI chat once — add, toggle, or reconnect upstreams anytime.
+        behind a single OAuth 2.1 endpoint secured by <code>auth.n25tech.com</code>.
       </p>
       <div class="code-box">${esc(endpoint)}</div>
       <div class="hero-grid">
         <div class="hero-feat">
           <strong>Minuet &amp; Tonik Ready</strong>
-          <span>Pre-configured by default with 1-click OAuth 2.1 connection or personal access tokens.</span>
+          <span>Pre-configured by default with 1-click OAuth 2.1 connection or Bearer tokens.</span>
         </div>
         <div class="hero-feat">
-          <strong>OAuth 2.1 + Bearer Tokens</strong>
-          <span>Works seamlessly with Claude, ChatGPT, Cursor, Claude Code, and Gemini CLI.</span>
+          <strong>OAuth 2.1 + ES256 JWTs</strong>
+          <span>Pure Resource Server delegating auth to <code>auth.n25tech.com</code> for Claude, ChatGPT, Cursor, and Gemini CLI.</span>
         </div>
         <div class="hero-feat">
           <strong>Encrypted &amp; Namespaced</strong>
           <span>Upstream secrets are encrypted with AES-256-GCM at rest; tools are prefixed cleanly (<code>minuet__*</code>, <code>tonik__*</code>).</span>
         </div>
       </div>
-      ${
-        state.authEnabled
-          ? `<a class="btn btn-primary" href="/api/auth/google/start">Sign in with Google</a>`
-          : `<p class="server-error">Google Sign-In is not configured on this deployment yet. Set <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> secrets in Cloudflare.</p>`
-      }
+      <a class="btn btn-primary" href="/api/auth/login">Sign in with n25tech</a>
     </section>
   `;
 }
@@ -334,109 +318,34 @@ function renderServersTab(): string {
 
 function renderConnectTab(): string {
   const endpoint = gatewayEndpointUrl();
-  const tokenRows = state.tokens
-    .map(
-      (t) => `
-      <tr>
-        <td><strong>${esc(t.name)}</strong></td>
-        <td>${t.scopes.includes("write") ? "All tools (read &amp; write)" : "Read-only"}</td>
-        <td>${esc(formatDate(t.lastUsedAt))}</td>
-        <td>${t.expiresAt ? esc(formatDate(t.expiresAt)) : "Never"}</td>
-        <td>
-          <button class="btn btn-sm btn-danger" data-revoke-token="${esc(t.id)}">Revoke</button>
-        </td>
-      </tr>
-    `,
-    )
-    .join("");
+  const claudeCmd = `claude mcp add --transport http mcpgw ${endpoint}`;
 
   return `
     <div class="server-list">
       <section class="card">
-        <h2 style="margin:0 0 0.45rem;font-size:1.05rem;">Option 1: Connect via OAuth 2.1 (Recommended)</h2>
+        <h2 style="margin:0 0 0.45rem;font-size:1.05rem;">Connect Your AI Assistant via OAuth 2.1</h2>
         <p style="margin:0 0 0.85rem;font-size:0.88rem;color:var(--text-muted);">
           Paste this single MCP Server URL into <strong>Claude.ai</strong>, <strong>Claude Desktop</strong>, <strong>ChatGPT</strong>, <strong>Cursor</strong>, or <strong>Gemini CLI</strong>.
-          Your client will discover OAuth 2.1 automatically and prompt you to authorize access.
+          Your client discovers <code>${esc(state.authIssuer)}</code> automatically via RFC 9728 and prompts you to authorize read-only or full access.
         </p>
-        <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
+        <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;margin-bottom:0.85rem;">
           <div class="code-box" style="flex:1;min-width:240px;">${esc(endpoint)}</div>
           <button class="btn btn-primary" data-copy="${esc(endpoint)}" data-copy-label="Gateway URL copied!">Copy URL</button>
+        </div>
+        <p style="margin:0 0 0.4rem;font-size:0.82rem;color:var(--text-dim);">Claude Code CLI:</p>
+        <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
+          <div class="code-box" style="flex:1;min-width:240px;">${esc(claudeCmd)}</div>
+          <button class="btn btn-sm" data-copy="${esc(claudeCmd)}" data-copy-label="CLI command copied!">Copy</button>
         </div>
       </section>
 
       <section class="card">
-        <h2 style="margin:0 0 0.45rem;font-size:1.05rem;">Option 2: Personal Access Token</h2>
-        <p style="margin:0 0 1rem;font-size:0.88rem;color:var(--text-muted);">
-          For CLI tools or custom AI chats that prefer a static <code>Authorization: Bearer mgw_...</code> header or <code>?token=mgw_...</code> query parameter.
+        <h2 style="margin:0 0 0.45rem;font-size:1.05rem;">Manage Connected AI Assistants</h2>
+        <p style="margin:0 0 0.9rem;font-size:0.88rem;color:var(--text-muted);">
+          All OAuth 2.1 grants, refresh tokens, and sessions across n25tech apps are managed centrally at <strong>${esc(state.authIssuer)}</strong>.
+          You can view active AI assistants and revoke access anytime from your n25tech Auth dashboard.
         </p>
-        <form id="form-create-token">
-          <div class="form-row">
-            <div class="field">
-              <label for="token-name">Token Name</label>
-              <input id="token-name" name="name" required maxlength="60" placeholder="e.g. Claude Code Laptop" />
-            </div>
-            <div class="field">
-              <label for="token-level">Access Level</label>
-              <select id="token-level" name="level">
-                <option value="write">All tools (read &amp; write)</option>
-                <option value="read">Read-only tools only</option>
-              </select>
-            </div>
-          </div>
-          <div class="form-row">
-            <div class="field">
-              <label for="token-expiry">Expiration</label>
-              <select id="token-expiry" name="expiresInDays">
-                <option value="90">90 days</option>
-                <option value="30">30 days</option>
-                <option value="365">1 year</option>
-                <option value="0">No expiration</option>
-              </select>
-            </div>
-            <div class="field" style="justify-content:flex-end;">
-              <button type="submit" class="btn btn-primary">Create Access Token</button>
-            </div>
-          </div>
-        </form>
-
-        ${
-          state.newTokenResult
-            ? `
-            <div class="token-reveal">
-              <strong>Token created for "${esc(state.newTokenResult.name)}" — copy it now (shown only once):</strong>
-              <div class="code-box" style="margin:0.55rem 0;">${esc(state.newTokenResult.token)}</div>
-              <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.65rem;">
-                <button class="btn btn-sm btn-primary" data-copy="${esc(state.newTokenResult.token)}" data-copy-label="Access token copied!">Copy Token</button>
-                <button class="btn btn-sm" data-copy="${esc(`claude mcp add --transport http mcpgw ${endpoint} --header "Authorization: Bearer ${state.newTokenResult.token}"`)}" data-copy-label="Claude Code command copied!">Copy Claude Code CLI</button>
-                <button class="btn btn-sm" data-copy="${esc(`${endpoint}?token=${state.newTokenResult.token}`)}" data-copy-label="Tokenized URL copied!">Copy URL with ?token=</button>
-              </div>
-              <div class="code-box">claude mcp add --transport http mcpgw ${esc(endpoint)} --header "Authorization: Bearer ${esc(state.newTokenResult.token)}"</div>
-            </div>
-          `
-            : ""
-        }
-      </section>
-
-      <section class="card">
-        <h2 style="margin:0 0 0.75rem;font-size:1.05rem;">Active Tokens &amp; Connected Assistants</h2>
-        ${
-          state.tokens.length === 0
-            ? `<p style="margin:0;font-size:0.88rem;color:var(--text-dim);">No active tokens yet.</p>`
-            : `<div style="overflow-x:auto;">
-                 <table class="list-table">
-                   <thead>
-                     <tr>
-                       <th>Name</th>
-                       <th>Access</th>
-                       <th>Last Used</th>
-                       <th>Expires</th>
-                       <th></th>
-                     </tr>
-                   </thead>
-                   <tbody>${tokenRows}</tbody>
-                 </table>
-               </div>`
-        }
+        <a class="btn btn-primary" href="${esc(state.authIssuer)}" target="_blank" rel="noopener">Open n25tech Auth Dashboard →</a>
       </section>
     </div>
   `;
@@ -584,7 +493,7 @@ function renderDashboard(): string {
       (sum, s) =>
         sum +
         s.tools.filter((t) => !s.disabledTools.includes(t.name)).length,
-      1, // +1 for built-in gateway__list_servers
+      1,
     );
   const endpoint = gatewayEndpointUrl();
 
@@ -612,7 +521,7 @@ function renderDashboard(): string {
         MCP Servers (${state.servers.length})
       </button>
       <button class="tab ${state.tab === "connect" ? "active" : ""}" data-tab="connect">
-        Connect AI &amp; Tokens (${state.tokens.length})
+        Connect AI
       </button>
       <button class="tab ${state.tab === "logs" ? "active" : ""}" data-tab="logs">
         Activity Log (${state.logs.length})
@@ -672,7 +581,11 @@ function render() {
 
       <footer class="footer">
         <span>MCP Gateway · Unified Model Context Protocol Router</span>
-        <span><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></span>
+        <span>
+          <a href="${esc(state.authIssuer)}" target="_blank" rel="noopener">n25tech Auth</a> ·
+          <a href="/privacy">Privacy</a> ·
+          <a href="/terms">Terms</a>
+        </span>
       </footer>
     </div>
     ${
@@ -696,7 +609,6 @@ function bindEvents() {
     await logout();
     state.user = null;
     state.servers = [];
-    state.tokens = [];
     state.logs = [];
     render();
   });
@@ -931,7 +843,6 @@ function bindEvents() {
       });
     });
 
-  // Modal events
   document
     .getElementById("btn-cancel-modal")
     ?.addEventListener("click", () => {
@@ -999,9 +910,11 @@ function bindEvents() {
             description,
             url,
             authType,
-            bearerToken: authType === "bearer" && bearerToken ? bearerToken : undefined,
+            bearerToken:
+              authType === "bearer" && bearerToken ? bearerToken : undefined,
             headers,
-            oauthClientId: authType === "oauth" && oauthClientId ? oauthClientId : undefined,
+            oauthClientId:
+              authType === "oauth" && oauthClientId ? oauthClientId : undefined,
             oauthClientSecret:
               authType === "oauth" && oauthClientSecret
                 ? oauthClientSecret
@@ -1018,7 +931,8 @@ function bindEvents() {
             description,
             url,
             authType,
-            bearerToken: authType === "bearer" && bearerToken ? bearerToken : undefined,
+            bearerToken:
+              authType === "bearer" && bearerToken ? bearerToken : undefined,
             headers,
             oauthClientId:
               authType === "oauth" ? oauthClientId || null : undefined,
@@ -1040,53 +954,6 @@ function bindEvents() {
           "error",
         );
       }
-    });
-
-  // Tokens form
-  document
-    .getElementById("form-create-token")
-    ?.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const form = new FormData(e.currentTarget as HTMLFormElement);
-      const name = String(form.get("name") || "").trim();
-      const level = String(form.get("level") || "write");
-      const expiresInDays = Number(form.get("expiresInDays") || "90");
-      const scopes: TokenScope[] =
-        level === "read" ? ["read"] : ["read", "write"];
-
-      try {
-        const created = await createAccessToken({
-          name,
-          scopes,
-          expiresInDays,
-        });
-        state.newTokenResult = { token: created.token, name: created.name };
-        state.tokens = [created, ...state.tokens];
-        showToast("Access token created!", "success");
-      } catch (err) {
-        showToast(
-          err instanceof Error ? err.message : "Could not create token.",
-          "error",
-        );
-      }
-    });
-
-  document
-    .querySelectorAll<HTMLButtonElement>("[data-revoke-token]")
-    .forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.revokeToken!;
-        try {
-          await revokeAccessToken(id);
-          state.tokens = state.tokens.filter((t) => t.id !== id);
-          showToast("Token revoked.", "success");
-        } catch (err) {
-          showToast(
-            err instanceof Error ? err.message : "Could not revoke token.",
-            "error",
-          );
-        }
-      });
     });
 
   document

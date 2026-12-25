@@ -26,6 +26,8 @@
     { "name": "MCP_LIMITER", "namespace_id": "5103", "simple": { "limit": 120, "period": 60 } }
   ],
   "vars": {
-    "APP_HOST": "mcpgw.n25tech.com"
+    "APP_HOST": "mcpgw.n25tech.com",
+    "AUTH_ISSUER": "https://auth.n25tech.com",
+    "AUTH_CLIENT_ID": "mcpgw-web"
   }
 }

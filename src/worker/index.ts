@@ -1,57 +1,29 @@
 import { Hono } from "hono";
 import type { UpstreamAuthType } from "../shared/types";
 import {
-  createSessionForUser,
+  clearAuthCookies,
   formatCookie,
   generateRandomToken,
+  getAuthClientId,
   getAuthenticatedUser,
-  isAuthConfigured,
+  getAuthIssuer,
   isHttpsRequest,
   isLocalhostOrigin,
-  OAUTH_STATE_COOKIE_NAME,
   parseCookieHeader,
-  revokeSession,
-  SESSION_COOKIE_NAME,
+  PKCE_COOKIE_NAME,
+  REFRESH_COOKIE_NAME,
+  setAuthCookies,
   timingSafeEqual,
   verifySameOrigin,
 } from "./auth";
-import { escapeHtml, randomSecret } from "./lib/crypto";
+import { sha256Base64Url } from "./lib/crypto";
+import { verifyN25Jwt } from "./lib/jwt-verify";
 import {
   handleMcpDelete,
   handleMcpGet,
   handleMcpPost,
 } from "./lib/mcp-gateway";
-import {
-  authenticateOAuthClient,
-  authorizationServerMetadata,
-  createAuthorizationCode,
-  defaultLevelForScope,
-  exchangeAuthorizationCode,
-  exchangeRefreshToken,
-  getClient,
-  isValidCodeChallenge,
-  isValidResource,
-  OAUTH_CORS_HEADERS,
-  OAuthError,
-  type OAuthClient,
-  protectedResourceMetadata,
-  registerClient,
-  scopesForLevel,
-} from "./lib/oauth";
-import {
-  oauthHtmlPage,
-  renderOAuthConsentPage,
-  renderOAuthSignInPage,
-  renderPrivacyPage,
-  renderTermsPage,
-} from "./lib/pages";
-import {
-  createToken,
-  listTokens,
-  revokeToken,
-  SCOPES,
-  type TokenScope,
-} from "./lib/tokens";
+import { renderPrivacyPage, renderTermsPage } from "./lib/pages";
 import {
   completeUpstreamOAuthCallback,
   startUpstreamOAuthFlow,
@@ -71,13 +43,8 @@ import {
   validateSlug,
 } from "./lib/upstream-store";
 import { validateUpstreamUrl } from "./lib/url-safety";
-import type { AuthUser, D1DatabaseLike, Env } from "./types";
+import type { Env } from "./types";
 
-const SESSION_MAX_AGE_SEC = 30 * 86400;
-const OAUTH_RETURN_COOKIE_NAME = "mcpgw_oauth_return";
-const OAUTH_CSRF_COOKIE_NAME = "mcpgw_oauth_csrf";
-const MAX_OAUTH_BODY_BYTES = 16 * 1024;
-const TOKEN_EXPIRY_DAYS = [30, 90, 365, 0];
 const VALID_AUTH_TYPES: readonly UpstreamAuthType[] = [
   "oauth",
   "bearer",
@@ -85,19 +52,17 @@ const VALID_AUTH_TYPES: readonly UpstreamAuthType[] = [
   "none",
 ];
 
-const OPEN_MCP_PATHS = new Set([
-  "/api/mcp",
-  "/api/oauth/register",
-  "/api/oauth/token",
-]);
+const MCP_CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "Content-Type, Authorization, Accept, MCP-Protocol-Version, Mcp-Session-Id",
+  "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
+};
+
 const PROTECTED_RESOURCE_PATHS = new Set([
   "oauth-protected-resource",
   "oauth-protected-resource/api/mcp",
-]);
-const AUTH_SERVER_PATHS = new Set([
-  "oauth-authorization-server",
-  "oauth-authorization-server/api/mcp",
-  "openid-configuration",
 ]);
 const NO_STORE_HEADERS = { "Cache-Control": "no-store", Pragma: "no-cache" };
 
@@ -131,16 +96,6 @@ async function checkRateLimit(
   return res.success;
 }
 
-function isSafeOAuthReturnPath(path: string | null | undefined): path is string {
-  return Boolean(
-    path &&
-      (path === "/api/oauth/authorize" ||
-        path.startsWith("/api/oauth/authorize?")) &&
-      !/[\r\n\\]/.test(path) &&
-      path.length <= 2048,
-  );
-}
-
 function parseHeadersInput(raw: unknown): Record<string, string> | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const out: Record<string, string> = {};
@@ -153,18 +108,13 @@ function parseHeadersInput(raw: unknown): Record<string, string> | null {
   return out;
 }
 
-// === OPEN CORS FOR CROSS-ORIGIN MCP & OAUTH PROTOCOL ENDPOINTS ===
-app.use("/api/*", async (c, next) => {
-  const pathname = new URL(c.req.url).pathname;
-  if (!OPEN_MCP_PATHS.has(pathname)) {
-    await next();
-    return;
-  }
+// === OPEN CORS FOR CROSS-ORIGIN MCP ENDPOINT ===
+app.use("/api/mcp", async (c, next) => {
   if (c.req.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: OAUTH_CORS_HEADERS });
+    return new Response(null, { status: 204, headers: MCP_CORS_HEADERS });
   }
   await next();
-  c.res = withHeaders(c.res, OAUTH_CORS_HEADERS);
+  c.res = withHeaders(c.res, MCP_CORS_HEADERS);
 });
 
 // === HEALTH ===
@@ -175,192 +125,158 @@ app.get("/api/health", (c) => {
     service: "mcp-gateway",
     version: "1.0.0",
     host: env.APP_HOST ?? "mcpgw.n25tech.com",
-    authEnabled: isAuthConfigured(env),
+    authIssuer: getAuthIssuer(env),
     d1Configured: Boolean(env.DB),
     encryptionConfigured: Boolean(env.ENCRYPTION_KEY),
   });
 });
 
-// === AUTH: SESSION STATUS ===
+// === AUTH: SESSION STATUS (STATELESS ES256 JWT VERIFICATION VIA auth.n25tech.com) ===
 app.get("/api/auth/me", async (c) => {
-  const env = c.env ?? {};
-  const authEnabled = isAuthConfigured(env);
+  const authIssuer = getAuthIssuer(c.env);
   const user = await getAuthenticatedUser(c);
-  if (!user) {
-    return c.json(
-      { authenticated: false, authEnabled, user: null },
-      200,
-      NO_STORE_HEADERS,
-    );
-  }
   return c.json(
-    { authenticated: true, authEnabled, user },
+    {
+      authenticated: Boolean(user),
+      authIssuer,
+      user,
+    },
     200,
     NO_STORE_HEADERS,
   );
 });
 
-// === AUTH: GOOGLE OAUTH START ===
-app.get("/api/auth/google/start", async (c) => {
-  const env = c.env ?? {};
-  if (!isAuthConfigured(env)) {
-    return c.json(
-      { error: "Google sign-in is not configured on this deployment yet." },
-      503,
-    );
-  }
-  if (!(await checkRateLimit(env.AUTH_LIMITER, `auth:${getClientIp(c.req.raw)}`))) {
+// === AUTH: OPTION A PKCE LOGIN REDIRECT TO auth.n25tech.com ===
+app.get("/api/auth/login", async (c) => {
+  if (!(await checkRateLimit(c.env?.AUTH_LIMITER, `auth:${getClientIp(c.req.raw)}`))) {
     return c.json({ error: "Too many auth requests. Try again shortly." }, 429);
   }
 
-  const stateNonce = generateRandomToken(32);
+  const issuer = getAuthIssuer(c.env);
+  const clientId = getAuthClientId(c.env);
   const origin = new URL(c.req.url).origin;
   const redirectUri = `${origin}/api/auth/callback`;
 
-  const googleUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-  googleUrl.searchParams.set("client_id", env.GOOGLE_CLIENT_ID!);
-  googleUrl.searchParams.set("redirect_uri", redirectUri);
-  googleUrl.searchParams.set("response_type", "code");
-  googleUrl.searchParams.set("scope", "openid email profile");
-  googleUrl.searchParams.set("state", stateNonce);
-  googleUrl.searchParams.set("prompt", "select_account");
+  const state = generateRandomToken(24);
+  const codeVerifier = generateRandomToken(48);
+  const codeChallenge = await sha256Base64Url(codeVerifier);
 
-  const secure = isHttpsRequest(c.req.raw);
+  const authUrl = new URL(`${issuer}/oauth/authorize`);
+  authUrl.searchParams.set("client_id", clientId);
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("code_challenge", codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
+  authUrl.searchParams.set("scope", "app");
+  authUrl.searchParams.set("resource", origin);
+  authUrl.searchParams.set("state", state);
+
   c.header(
     "Set-Cookie",
-    formatCookie(OAUTH_STATE_COOKIE_NAME, stateNonce, {
+    formatCookie(PKCE_COOKIE_NAME, `${state}:${codeVerifier}`, {
       maxAgeSec: 600,
-      secure,
+      secure: isHttpsRequest(c.req.raw),
       httpOnly: true,
       sameSite: "Lax",
+      path: "/api/auth/callback",
     }),
   );
-  const returnTo = new URL(c.req.url).searchParams.get("return_to");
-  if (isSafeOAuthReturnPath(returnTo)) {
-    c.header(
-      "Set-Cookie",
-      formatCookie(OAUTH_RETURN_COOKIE_NAME, returnTo, {
-        maxAgeSec: 600,
-        secure,
-        httpOnly: true,
-        sameSite: "Lax",
-      }),
-      { append: true },
-    );
-  }
-  return c.redirect(googleUrl.toString(), 302);
+
+  return c.redirect(authUrl.toString(), 302);
 });
 
-// === AUTH: GOOGLE OAUTH CALLBACK ===
+// === AUTH: OPTION A PKCE CALLBACK FROM auth.n25tech.com ===
 app.get("/api/auth/callback", async (c) => {
-  const env = c.env ?? {};
-  if (!isAuthConfigured(env)) {
-    return c.redirect("/?auth_error=not_configured", 302);
-  }
-  if (!(await checkRateLimit(env.AUTH_LIMITER, `auth:${getClientIp(c.req.raw)}`))) {
+  if (!(await checkRateLimit(c.env?.AUTH_LIMITER, `auth:${getClientIp(c.req.raw)}`))) {
     return c.redirect("/?auth_error=rate_limited", 302);
   }
 
   const url = new URL(c.req.url);
+  const errParam = url.searchParams.get("error");
+  if (errParam) {
+    return c.redirect(`/?auth_error=${encodeURIComponent(errParam)}`, 302);
+  }
+
   const code = url.searchParams.get("code");
   const returnedState = url.searchParams.get("state");
   const cookies = parseCookieHeader(c.req.header("Cookie"));
-  const cookieState = cookies[OAUTH_STATE_COOKIE_NAME];
+  const pkceCookie = cookies[PKCE_COOKIE_NAME];
 
-  if (!code || !returnedState || !cookieState) {
+  // Clear one-time PKCE cookie
+  c.header(
+    "Set-Cookie",
+    formatCookie(PKCE_COOKIE_NAME, "", {
+      maxAgeSec: 0,
+      secure: isHttpsRequest(c.req.raw),
+      httpOnly: true,
+      sameSite: "Lax",
+      path: "/api/auth/callback",
+    }),
+  );
+
+  if (!code || !returnedState || !pkceCookie) {
     return c.redirect("/?auth_error=invalid_state", 302);
   }
-  if (!timingSafeEqual(cookieState, returnedState)) {
+
+  const sep = pkceCookie.indexOf(":");
+  if (sep === -1) {
+    return c.redirect("/?auth_error=invalid_state", 302);
+  }
+  const expectedState = pkceCookie.slice(0, sep);
+  const codeVerifier = pkceCookie.slice(sep + 1);
+  if (!timingSafeEqual(expectedState, returnedState)) {
     return c.redirect("/?auth_error=state_mismatch", 302);
   }
 
-  const redirectUri = `${url.origin}/api/auth/callback`;
-  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+  const issuer = getAuthIssuer(c.env);
+  const clientId = getAuthClientId(c.env);
+  const origin = url.origin;
+  const redirectUri = `${origin}/api/auth/callback`;
+
+  const tokenRes = await fetch(`${issuer}/oauth/token`, {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    },
     body: new URLSearchParams({
-      code,
-      client_id: env.GOOGLE_CLIENT_ID!,
-      client_secret: env.GOOGLE_CLIENT_SECRET!,
-      redirect_uri: redirectUri,
       grant_type: "authorization_code",
-    }),
+      client_id: clientId,
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: codeVerifier,
+      resource: origin,
+    }).toString(),
+    signal: AbortSignal.timeout(8000),
   });
   if (!tokenRes.ok) {
     return c.redirect("/?auth_error=token_exchange_failed", 302);
   }
 
-  const tokenData = (await tokenRes.json()) as { access_token?: string };
+  const tokenData = (await tokenRes.json()) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+  };
   if (!tokenData.access_token) {
     return c.redirect("/?auth_error=missing_access_token", 302);
   }
 
-  const profileRes = await fetch(
-    "https://openidconnect.googleapis.com/v1/userinfo",
-    {
-      headers: { Authorization: `Bearer ${tokenData.access_token}` },
-    },
-  );
-  if (!profileRes.ok) {
-    return c.redirect("/?auth_error=profile_failed", 302);
+  const verified = await verifyN25Jwt(tokenData.access_token, {
+    issuer,
+    expectedAudience: origin,
+  });
+  if (!verified) {
+    return c.redirect("/?auth_error=invalid_jwt", 302);
   }
 
-  const profile = (await profileRes.json()) as {
-    sub?: string;
-    email?: string;
-    email_verified?: boolean;
-    name?: string;
-    picture?: string;
-  };
-  if (!profile.sub || !profile.email || profile.email_verified === false) {
-    return c.redirect("/?auth_error=unverified_email", 302);
-  }
+  setAuthCookies(c, {
+    accessToken: tokenData.access_token,
+    refreshToken: tokenData.refresh_token,
+    expiresIn: tokenData.expires_in,
+  });
 
-  const user: AuthUser = {
-    id: `google:${profile.sub}`,
-    email: profile.email.toLowerCase(),
-    name: profile.name || profile.email.split("@")[0],
-    avatarUrl: profile.picture,
-  };
-
-  const { token } = await createSessionForUser(env, user);
-  const secure = isHttpsRequest(c.req.raw);
-
-  c.header(
-    "Set-Cookie",
-    formatCookie(OAUTH_STATE_COOKIE_NAME, "", {
-      maxAgeSec: 0,
-      secure,
-      httpOnly: true,
-      sameSite: "Lax",
-    }),
-  );
-  c.header(
-    "Set-Cookie",
-    formatCookie(SESSION_COOKIE_NAME, token, {
-      maxAgeSec: SESSION_MAX_AGE_SEC,
-      secure,
-      httpOnly: true,
-      sameSite: "Lax",
-    }),
-    { append: true },
-  );
-
-  const returnTo = cookies[OAUTH_RETURN_COOKIE_NAME];
-  if (returnTo) {
-    c.header(
-      "Set-Cookie",
-      formatCookie(OAUTH_RETURN_COOKIE_NAME, "", {
-        maxAgeSec: 0,
-        secure,
-        httpOnly: true,
-        sameSite: "Lax",
-      }),
-      { append: true },
-    );
-  }
-
-  return c.redirect(isSafeOAuthReturnPath(returnTo) ? returnTo : "/", 302);
+  return c.redirect("/", 302);
 });
 
 // === AUTH: LOGOUT ===
@@ -368,20 +284,22 @@ app.post("/api/auth/logout", async (c) => {
   if (!verifySameOrigin(c.req.raw)) {
     return c.json({ error: "Cross-origin request blocked" }, 403);
   }
-  await revokeSession(c);
-  c.header(
-    "Set-Cookie",
-    formatCookie(SESSION_COOKIE_NAME, "", {
-      maxAgeSec: 0,
-      secure: isHttpsRequest(c.req.raw),
-      httpOnly: true,
-      sameSite: "Lax",
-    }),
-  );
+  const cookies = parseCookieHeader(c.req.header("Cookie"));
+  const refreshToken = cookies[REFRESH_COOKIE_NAME];
+  if (refreshToken) {
+    const issuer = getAuthIssuer(c.env);
+    await fetch(`${issuer}/oauth/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: refreshToken }).toString(),
+      signal: AbortSignal.timeout(4000),
+    }).catch(() => {});
+  }
+  clearAuthCookies(c);
   return c.json({ ok: true });
 });
 
-// === UPSTREAM SERVERS MANAGEMENT (SESSION AUTH) ===
+// === UPSTREAM SERVERS MANAGEMENT (JWT COOKIE AUTH) ===
 app.get("/api/servers", async (c) => {
   const db = c.env?.DB;
   if (!db) return c.json({ error: "D1 database not configured" }, 503);
@@ -392,7 +310,7 @@ app.get("/api/servers", async (c) => {
   const servers = await Promise.all(
     records.map((r) => toPublicServer(r, c.env?.ENCRYPTION_KEY)),
   );
-  return Response.json({ servers }, { headers: NO_STORE_HEADERS });
+  return c.json({ servers }, 200, NO_STORE_HEADERS);
 });
 
 app.post("/api/servers", async (c) => {
@@ -442,13 +360,26 @@ app.post("/api/servers", async (c) => {
   }
 
   const credentials: UpstreamCredentials = {};
-  if (authType === "bearer" && typeof body.bearerToken === "string" && body.bearerToken.trim()) {
+  if (
+    authType === "bearer" &&
+    typeof body.bearerToken === "string" &&
+    body.bearerToken.trim()
+  ) {
     credentials.bearerToken = body.bearerToken.trim();
   } else if (authType === "headers" && body.headers !== undefined) {
     const parsed = parseHeadersInput(body.headers);
-    if (!parsed) return c.json({ error: "Custom headers must be a JSON object of string key/values." }, 400);
+    if (!parsed) {
+      return c.json(
+        { error: "Custom headers must be a JSON object of string key/values." },
+        400,
+      );
+    }
     credentials.headers = parsed;
-  } else if (authType === "oauth" && typeof body.oauthClientSecret === "string" && body.oauthClientSecret.trim()) {
+  } else if (
+    authType === "oauth" &&
+    typeof body.oauthClientSecret === "string" &&
+    body.oauthClientSecret.trim()
+  ) {
     credentials.oauthClientSecret = body.oauthClientSecret.trim();
   }
 
@@ -460,6 +391,8 @@ app.post("/api/servers", async (c) => {
   }
 
   try {
+    // Ensure user profile exists before inserting custom server
+    await listUpstreamServers(db, user.id);
     const created = await createUpstreamServer(
       db,
       user.id,
@@ -481,9 +414,10 @@ app.post("/api/servers", async (c) => {
       },
       c.env?.ENCRYPTION_KEY,
     );
-    return Response.json(
+    return c.json(
       { server: await toPublicServer(created, c.env?.ENCRYPTION_KEY) },
-      { status: 201, headers: NO_STORE_HEADERS },
+      201,
+      NO_STORE_HEADERS,
     );
   } catch (error) {
     return c.json(
@@ -502,12 +436,13 @@ app.post("/api/servers/restore-defaults", async (c) => {
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: "Not signed in" }, 401);
 
+  await listUpstreamServers(db, user.id);
   const added = await insertMissingDefaults(db, user.id);
   const records = await listUpstreamServers(db, user.id);
   const servers = await Promise.all(
     records.map((r) => toPublicServer(r, c.env?.ENCRYPTION_KEY)),
   );
-  return Response.json({ added, servers }, { headers: NO_STORE_HEADERS });
+  return c.json({ added, servers }, 200, NO_STORE_HEADERS);
 });
 
 // === UPSTREAM OAUTH 2.1 CALLBACK ===
@@ -602,7 +537,10 @@ app.put("/api/servers/:id", async (c) => {
   } else if (body.headers !== undefined) {
     const parsed = parseHeadersInput(body.headers);
     if (!parsed) {
-      return c.json({ error: "Custom headers must be a JSON object of string key/values." }, 400);
+      return c.json(
+        { error: "Custom headers must be a JSON object of string key/values." },
+        400,
+      );
     }
     credentials = { headers: parsed };
   } else if (
@@ -657,9 +595,10 @@ app.put("/api/servers/:id", async (c) => {
       c.env?.ENCRYPTION_KEY,
     );
     if (!updated) return c.json({ error: "Server not found." }, 404);
-    return Response.json(
+    return c.json(
       { server: await toPublicServer(updated, c.env?.ENCRYPTION_KEY) },
-      { headers: NO_STORE_HEADERS },
+      200,
+      NO_STORE_HEADERS,
     );
   } catch (error) {
     return c.json(
@@ -700,7 +639,7 @@ app.post("/api/servers/:id/sync", async (c) => {
   });
   const refreshed = await getUpstreamServerById(db, user.id, server.id);
 
-  return Response.json(
+  return c.json(
     {
       ok: synced.ok,
       error: synced.error,
@@ -708,7 +647,8 @@ app.post("/api/servers/:id/sync", async (c) => {
         ? await toPublicServer(refreshed, c.env?.ENCRYPTION_KEY)
         : null,
     },
-    { headers: NO_STORE_HEADERS },
+    200,
+    NO_STORE_HEADERS,
   );
 });
 
@@ -738,7 +678,7 @@ app.post("/api/servers/:id/oauth/start", async (c) => {
       c.env.ENCRYPTION_KEY,
       { allowLocalhost: isLocalhostOrigin(c.req.url) },
     );
-    return Response.json(result, { headers: NO_STORE_HEADERS });
+    return c.json(result, 200, NO_STORE_HEADERS);
   } catch (error) {
     return c.json(
       {
@@ -752,100 +692,22 @@ app.post("/api/servers/:id/oauth/start", async (c) => {
   }
 });
 
-// === REQUEST LOGS (SESSION AUTH) ===
+// === REQUEST LOGS ===
 app.get("/api/logs", async (c) => {
   const db = c.env?.DB;
   if (!db) return c.json({ error: "D1 database not configured" }, 503);
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: "Not signed in" }, 401);
-  return Response.json(
+  return c.json(
     { logs: await listRequestLogs(db, user.id, 50) },
-    { headers: NO_STORE_HEADERS },
+    200,
+    NO_STORE_HEADERS,
   );
 });
 
-// === GATEWAY ACCESS TOKENS (SESSION AUTH) ===
-app.get("/api/tokens", async (c) => {
-  const db = c.env?.DB;
-  if (!db) return c.json({ error: "D1 database not configured" }, 503);
-  const user = await getAuthenticatedUser(c);
-  if (!user) return c.json({ error: "Not signed in" }, 401);
-  return Response.json(
-    { tokens: await listTokens(db, user.id) },
-    { headers: NO_STORE_HEADERS },
-  );
-});
-
-app.post("/api/tokens", async (c) => {
-  const db = c.env?.DB;
-  if (!db) return c.json({ error: "D1 database not configured" }, 503);
-  if (!verifySameOrigin(c.req.raw)) {
-    return c.json({ error: "Cross-origin request blocked" }, 403);
-  }
-  const user = await getAuthenticatedUser(c);
-  if (!user) return c.json({ error: "Not signed in" }, 401);
-  if (!(await checkRateLimit(c.env?.WRITE_LIMITER, `write:${user.id}`))) {
-    return c.json({ error: "Rate limit exceeded." }, 429);
-  }
-
-  let body: { name?: unknown; scopes?: unknown; expiresInDays?: unknown } | null =
-    null;
-  try {
-    body = (await c.req.json()) as {
-      name?: unknown;
-      scopes?: unknown;
-      expiresInDays?: unknown;
-    };
-  } catch {
-    body = null;
-  }
-
-  const name = body && typeof body.name === "string" ? body.name.trim() : "";
-  const rawScopes = body && Array.isArray(body.scopes) ? body.scopes : [];
-  const scopes: TokenScope[] = SCOPES.filter((s) => rawScopes.includes(s));
-  const expiresInDays = body ? Number(body.expiresInDays) : NaN;
-
-  if (!name || name.length > 60) {
-    return c.json({ error: "Give the token a name of up to 60 characters." }, 400);
-  }
-  if (!scopes.includes("read") || scopes.length !== rawScopes.length) {
-    return c.json({ error: "Invalid access level." }, 400);
-  }
-  if (!TOKEN_EXPIRY_DAYS.includes(expiresInDays)) {
-    return c.json({ error: "Invalid expiry." }, 400);
-  }
-
-  try {
-    return Response.json(
-      await createToken(db, user.id, { name, scopes, expiresInDays }),
-      { headers: NO_STORE_HEADERS },
-    );
-  } catch (error) {
-    if (error instanceof RangeError) {
-      return c.json({ error: error.message }, 400);
-    }
-    throw error;
-  }
-});
-
-app.delete("/api/tokens", async (c) => {
-  const db = c.env?.DB;
-  if (!db) return c.json({ error: "D1 database not configured" }, 503);
-  if (!verifySameOrigin(c.req.raw)) {
-    return c.json({ error: "Cross-origin request blocked" }, 403);
-  }
-  const user = await getAuthenticatedUser(c);
-  if (!user) return c.json({ error: "Not signed in" }, 401);
-  const id = new URL(c.req.url).searchParams.get("id");
-  if (!id || !(await revokeToken(db, user.id, id))) {
-    return c.json({ error: "No such token" }, 404);
-  }
-  return c.json({ revoked: id });
-});
-
-// === OAUTH 2.1 DISCOVERY (/.well-known/*) ===
+// === RFC 9728 PROTECTED RESOURCE METADATA (DELEGATES OAUTH 2.1 TO auth.n25tech.com) ===
 app.options("/.well-known/*", () => {
-  return new Response(null, { status: 204, headers: OAUTH_CORS_HEADERS });
+  return new Response(null, { status: 204, headers: MCP_CORS_HEADERS });
 });
 
 app.get("/.well-known/*", (c) => {
@@ -853,13 +715,18 @@ app.get("/.well-known/*", (c) => {
   const subPath = url.pathname
     .replace(/^\/\.well-known\/?/, "")
     .replace(/\/+$/, "");
-  const headers = { ...OAUTH_CORS_HEADERS, "Cache-Control": "no-cache" };
+  const headers = { ...MCP_CORS_HEADERS, "Cache-Control": "no-cache" };
 
   if (PROTECTED_RESOURCE_PATHS.has(subPath)) {
-    return Response.json(protectedResourceMetadata(url.origin), { headers });
-  }
-  if (AUTH_SERVER_PATHS.has(subPath)) {
-    return Response.json(authorizationServerMetadata(url.origin), { headers });
+    return Response.json(
+      {
+        resource: `${url.origin}/api/mcp`,
+        authorization_servers: [getAuthIssuer(c.env)],
+        scopes_supported: ["read", "write"],
+        bearer_methods_supported: ["header"],
+      },
+      { headers },
+    );
   }
   return new Response("Not found", { status: 404, headers });
 });
@@ -867,391 +734,6 @@ app.get("/.well-known/*", (c) => {
 // === LEGAL PAGES ===
 app.get("/privacy", () => renderPrivacyPage());
 app.get("/terms", () => renderTermsPage());
-
-// === GATEWAY OAUTH 2.1 SERVER (DCR, AUTHORIZE, TOKEN) ===
-type AuthValidationResult =
-  | { ok: false; pageError: string }
-  | {
-      ok: false;
-      redirectError: readonly [string, string];
-      client: OAuthClient;
-      redirectUri: string;
-    }
-  | { ok: true; client: OAuthClient; redirectUri: string };
-
-async function validateOAuthAuthorizeRequest(
-  db: D1DatabaseLike,
-  origin: string,
-  params: Record<string, string>,
-): Promise<AuthValidationResult> {
-  const client = await getClient(db, params.client_id);
-  if (!client) {
-    return {
-      ok: false,
-      pageError: "Unknown OAuth client. Try reconnecting from your AI assistant.",
-    };
-  }
-  const redirectUri = params.redirect_uri;
-  if (!redirectUri || !client.redirectUris.includes(redirectUri)) {
-    return { ok: false, pageError: "Invalid redirect_uri for this client." };
-  }
-  if (params.response_type !== "code") {
-    return {
-      ok: false,
-      redirectError: [
-        "unsupported_response_type",
-        "Only response_type=code is supported.",
-      ] as const,
-      client,
-      redirectUri,
-    };
-  }
-  if (
-    !isValidCodeChallenge(params.code_challenge) ||
-    params.code_challenge_method !== "S256"
-  ) {
-    return {
-      ok: false,
-      redirectError: [
-        "invalid_request",
-        "PKCE with code_challenge_method=S256 is required.",
-      ] as const,
-      client,
-      redirectUri,
-    };
-  }
-  if (!isValidResource(params.resource, origin)) {
-    return {
-      ok: false,
-      redirectError: ["invalid_target", "Unknown resource URI."] as const,
-      client,
-      redirectUri,
-    };
-  }
-  return { ok: true, client, redirectUri };
-}
-
-function redirectWithParams(
-  redirectUri: string,
-  params: Record<string, string | undefined | null>,
-  extraHeaders: Record<string, string> = {},
-): Response {
-  const url = new URL(redirectUri);
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== null && value !== "") {
-      url.searchParams.set(key, value);
-    }
-  }
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: url.toString(),
-      "Cache-Control": "no-store",
-      ...extraHeaders,
-    },
-  });
-}
-
-async function readTokenParams(
-  request: Request,
-): Promise<Record<string, string> | null> {
-  const contentType = (request.headers.get("Content-Type") || "").toLowerCase();
-  const raw = await request.text();
-  if (new TextEncoder().encode(raw).length > MAX_OAUTH_BODY_BYTES) return null;
-  if (contentType.includes("application/json")) {
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-      const out: Record<string, string> = {};
-      for (const [k, v] of Object.entries(parsed)) {
-        if (typeof v === "string") out[k] = v;
-      }
-      return out;
-    } catch {
-      return null;
-    }
-  }
-  const params: Record<string, string> = {};
-  for (const [key, value] of new URLSearchParams(raw)) params[key] = value;
-  return params;
-}
-
-app.post("/api/oauth/register", async (c) => {
-  const db = c.env?.DB;
-  if (!db) {
-    return c.json(
-      { error: "server_error", error_description: "D1 database not configured." },
-      503,
-    );
-  }
-  if (!(await checkRateLimit(c.env?.AUTH_LIMITER, `dcr:${getClientIp(c.req.raw)}`))) {
-    return Response.json(
-      {
-        error: "temporarily_unavailable",
-        error_description: "Too many registration requests.",
-      },
-      { status: 429 },
-    );
-  }
-  const raw = await c.req.raw.text();
-  if (new TextEncoder().encode(raw).length > MAX_OAUTH_BODY_BYTES) {
-    return Response.json(
-      {
-        error: "invalid_client_metadata",
-        error_description: "Registration payload too large.",
-      },
-      { status: 413 },
-    );
-  }
-  let body: unknown;
-  try {
-    body = JSON.parse(raw);
-  } catch {
-    return Response.json(
-      {
-        error: "invalid_client_metadata",
-        error_description: "Request body must be valid JSON.",
-      },
-      { status: 400 },
-    );
-  }
-  try {
-    const registered = await registerClient(db, body);
-    return Response.json(registered, { status: 201, headers: NO_STORE_HEADERS });
-  } catch (error) {
-    if (error instanceof OAuthError) {
-      return Response.json(
-        { error: error.error, error_description: error.description },
-        { status: error.status },
-      );
-    }
-    return Response.json(
-      { error: "server_error", error_description: "Registration failed." },
-      { status: 500 },
-    );
-  }
-});
-
-app.get("/api/oauth/authorize", async (c) => {
-  const db = c.env?.DB;
-  if (!db) return c.json({ error: "D1 database not configured" }, 503);
-  const url = new URL(c.req.url);
-  const params = Object.fromEntries(url.searchParams);
-  const checked = await validateOAuthAuthorizeRequest(db, url.origin, params);
-  if (!checked.ok) {
-    if ("pageError" in checked) {
-      return oauthHtmlPage(
-        "Cannot connect",
-        `<h1>Cannot connect</h1><p>${escapeHtml(checked.pageError)}</p>`,
-        { status: 400 },
-      );
-    }
-    return redirectWithParams(checked.redirectUri, {
-      error: checked.redirectError[0],
-      error_description: checked.redirectError[1],
-      state: params.state,
-    });
-  }
-
-  const user = await getAuthenticatedUser(c);
-  if (!user) {
-    const returnPath = `${url.pathname}${url.search}`;
-    return renderOAuthSignInPage(
-      checked.client.clientName,
-      returnPath,
-      isAuthConfigured(c.env ?? {}),
-    );
-  }
-
-  const servers = await listUpstreamServers(db, user.id);
-  const enabledNames = servers.filter((s) => s.enabled).map((s) => s.name);
-
-  const csrf = randomSecret("", 24);
-  const csrfCookie = formatCookie(OAUTH_CSRF_COOKIE_NAME, csrf, {
-    maxAgeSec: 600,
-    secure: isHttpsRequest(c.req.raw),
-    httpOnly: true,
-    sameSite: "Lax",
-    path: "/api/oauth/authorize",
-  });
-  return renderOAuthConsentPage({
-    clientName: checked.client.clientName,
-    userLabel: user.email || user.id,
-    enabledServerNames: enabledNames,
-    params,
-    csrf,
-    defaultLevel: defaultLevelForScope(params.scope),
-    csrfCookieHeader: csrfCookie,
-  });
-});
-
-app.post("/api/oauth/authorize", async (c) => {
-  const db = c.env?.DB;
-  if (!db) return c.json({ error: "D1 database not configured" }, 503);
-  if (!(await checkRateLimit(c.env?.AUTH_LIMITER, `oauth_auth:${getClientIp(c.req.raw)}`))) {
-    return oauthHtmlPage(
-      "Too many requests",
-      "<h1>Too many requests</h1><p>Please wait a moment and try again.</p>",
-      { status: 429 },
-    );
-  }
-  const url = new URL(c.req.url);
-  const origin = c.req.header("Origin");
-  if (origin && origin !== "null" && origin !== url.origin) {
-    return oauthHtmlPage(
-      "Invalid origin",
-      "<h1>Invalid request origin</h1><p>Please start the connection again from your AI assistant.</p>",
-      { status: 403 },
-    );
-  }
-  const form = await c.req.raw.formData();
-  const params: Record<string, string> = {};
-  for (const [key, value] of form.entries()) {
-    if (typeof value === "string") params[key] = value;
-  }
-  const checked = await validateOAuthAuthorizeRequest(db, url.origin, params);
-  if (!checked.ok) {
-    if ("pageError" in checked) {
-      return oauthHtmlPage(
-        "Cannot connect",
-        `<h1>Cannot connect</h1><p>${escapeHtml(checked.pageError)}</p>`,
-        { status: 400 },
-      );
-    }
-    return redirectWithParams(checked.redirectUri, {
-      error: checked.redirectError[0],
-      error_description: checked.redirectError[1],
-      state: params.state,
-    });
-  }
-
-  const user = await getAuthenticatedUser(c);
-  if (!user) {
-    return oauthHtmlPage(
-      "Session expired",
-      "<h1>Session expired</h1><p>Please go back and sign in to MCP Gateway again.</p>",
-      { status: 401 },
-    );
-  }
-
-  const cookies = parseCookieHeader(c.req.header("Cookie"));
-  const csrfCookie = cookies[OAUTH_CSRF_COOKIE_NAME];
-  if (!csrfCookie || !params.csrf || !timingSafeEqual(csrfCookie, params.csrf)) {
-    return oauthHtmlPage(
-      "Invalid request",
-      "<h1>Authorization expired</h1><p>Please start the connection again from your AI assistant.</p>",
-      { status: 403 },
-    );
-  }
-
-  const clearCsrf = {
-    "Set-Cookie": formatCookie(OAUTH_CSRF_COOKIE_NAME, "", {
-      maxAgeSec: 0,
-      secure: isHttpsRequest(c.req.raw),
-      httpOnly: true,
-      sameSite: "Lax",
-      path: "/api/oauth/authorize",
-    }),
-  };
-
-  if (params.decision !== "allow") {
-    return redirectWithParams(
-      checked.redirectUri,
-      {
-        error: "access_denied",
-        error_description: "The user declined access.",
-        state: params.state,
-      },
-      clearCsrf,
-    );
-  }
-
-  const scopes = scopesForLevel(params.level);
-  const code = await createAuthorizationCode(db, {
-    clientId: checked.client.clientId,
-    userId: user.id,
-    redirectUri: checked.redirectUri,
-    codeChallenge: params.code_challenge,
-    scopes,
-    clientName: checked.client.clientName,
-    resource: params.resource || `${url.origin}/api/mcp`,
-  });
-  return redirectWithParams(
-    checked.redirectUri,
-    { code, state: params.state },
-    clearCsrf,
-  );
-});
-
-app.post("/api/oauth/token", async (c) => {
-  const db = c.env?.DB;
-  if (!db) {
-    return c.json(
-      { error: "server_error", error_description: "D1 database not configured." },
-      503,
-    );
-  }
-  if (!(await checkRateLimit(c.env?.AUTH_LIMITER, `oauth_token:${getClientIp(c.req.raw)}`))) {
-    return Response.json(
-      {
-        error: "temporarily_unavailable",
-        error_description: "Too many token requests.",
-      },
-      { status: 429, headers: NO_STORE_HEADERS },
-    );
-  }
-  const params = await readTokenParams(c.req.raw);
-  if (!params) {
-    return Response.json(
-      { error: "invalid_request", error_description: "Malformed request body." },
-      { status: 400, headers: NO_STORE_HEADERS },
-    );
-  }
-  try {
-    const client = await authenticateOAuthClient(db, c.req.raw, params);
-    const grantType = params.grant_type;
-    let payload: unknown;
-    if (grantType === "authorization_code") {
-      payload = await exchangeAuthorizationCode(db, {
-        client,
-        code: params.code,
-        redirectUri: params.redirect_uri,
-        codeVerifier: params.code_verifier,
-        resource: params.resource,
-      });
-    } else if (grantType === "refresh_token") {
-      payload = await exchangeRefreshToken(db, {
-        client,
-        refreshToken: params.refresh_token,
-      });
-    } else {
-      throw new OAuthError(
-        "unsupported_grant_type",
-        "grant_type must be authorization_code or refresh_token.",
-      );
-    }
-    return Response.json(payload, { status: 200, headers: NO_STORE_HEADERS });
-  } catch (error) {
-    if (error instanceof OAuthError) {
-      return Response.json(
-        { error: error.error, error_description: error.description },
-        {
-          status: error.status,
-          headers: {
-            ...NO_STORE_HEADERS,
-            ...(error.status === 401
-              ? { "WWW-Authenticate": 'Basic realm="mcpgw"' }
-              : {}),
-          },
-        },
-      );
-    }
-    return Response.json(
-      { error: "server_error", error_description: "Token exchange failed." },
-      { status: 500, headers: NO_STORE_HEADERS },
-    );
-  }
-});
 
 // === GATEWAY MCP SERVER (/api/mcp) ===
 app.post("/api/mcp", async (c) => {
@@ -1268,15 +750,14 @@ app.post("/api/mcp", async (c) => {
     );
   }
   return handleMcpPost(db, c.req.raw, {
+    authIssuer: getAuthIssuer(c.env),
     encryptionKey: c.env?.ENCRYPTION_KEY,
     allowLocalhost: isLocalhostOrigin(c.req.url),
   });
 });
 
 app.get("/api/mcp", async (c) => {
-  const db = c.env?.DB;
-  if (!db) return c.json({ error: "D1 database not configured" }, 503);
-  return handleMcpGet(db, c.req.raw);
+  return handleMcpGet(c.req.raw, { authIssuer: getAuthIssuer(c.env) });
 });
 
 app.delete("/api/mcp", () => handleMcpDelete());

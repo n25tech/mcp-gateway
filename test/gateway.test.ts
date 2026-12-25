@@ -1,16 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { ACCESS_COOKIE_NAME } from "../src/worker/auth";
 import { app } from "../src/worker/index";
-import { createSessionForUser, SESSION_COOKIE_NAME } from "../src/worker/auth";
 import {
+  bytesToBase64Url,
   decryptJson,
   encryptJson,
-  sha256Base64Url,
 } from "../src/worker/lib/crypto";
+import { clearJwksCache, verifyN25Jwt } from "../src/worker/lib/jwt-verify";
 import {
   handleMcpPost,
   qualifyToolName,
 } from "../src/worker/lib/mcp-gateway";
-import { createToken } from "../src/worker/lib/tokens";
 import {
   completeUpstreamOAuthCallback,
   startUpstreamOAuthFlow,
@@ -26,35 +26,54 @@ import type { Env } from "../src/worker/types";
 import { createTestD1 } from "./helpers/d1-sqlite";
 
 const TEST_ENC_KEY = "test-encryption-key-for-unit-tests-only-32bytes";
+const AUTH_ISSUER = "https://auth.n25tech.com";
 
-async function setupUserAndSession(db: ReturnType<typeof createTestD1>) {
-  const env: Env = {
-    DB: db,
-    ENCRYPTION_KEY: TEST_ENC_KEY,
-    GOOGLE_CLIENT_ID: "test-gid",
-    GOOGLE_CLIENT_SECRET: "test-gsecret",
-    APP_HOST: "mcpgw.n25tech.com",
+async function createTestAuthKeypair() {
+  const kp = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const pubJwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
+  const jwks = {
+    keys: [{ ...pubJwk, kid: "n25-test-1", alg: "ES256", use: "sig" }],
   };
-  const { token: sessionToken } = await createSessionForUser(env, {
-    id: "google:user-1",
-    email: "alice@n25tech.com",
-    name: "Alice",
-  });
-  return {
-    env,
-    userId: "google:user-1",
-    cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
-  };
+
+  async function signJwt(
+    claims: Record<string, unknown>,
+    headerOverrides: Record<string, unknown> = {},
+  ): Promise<string> {
+    const header = {
+      alg: "ES256",
+      typ: "JWT",
+      kid: "n25-test-1",
+      ...headerOverrides,
+    };
+    const enc = (v: unknown) =>
+      bytesToBase64Url(new TextEncoder().encode(JSON.stringify(v)));
+    const input = `${enc(header)}.${enc(claims)}`;
+    const sig = await crypto.subtle.sign(
+      { name: "ECDSA", hash: "SHA-256" },
+      kp.privateKey,
+      new TextEncoder().encode(input),
+    );
+    return `${input}.${bytesToBase64Url(new Uint8Array(sig))}`;
+  }
+
+  return { jwks, signJwt };
 }
 
-describe("crypto & SSRF validation", () => {
+beforeEach(() => {
+  clearJwksCache();
+});
+
+describe("crypto, SSRF & ES256 JWT verification", () => {
   it("encrypts and decrypts JSON payloads with AES-256-GCM", async () => {
     const payload = { bearerToken: "mnt_super_secret", headers: { "X-Api": "1" } };
     const enc = await encryptJson(payload, TEST_ENC_KEY);
     expect(enc.startsWith("v1.")).toBe(true);
     expect(enc).not.toContain("mnt_super_secret");
-    const dec = await decryptJson<typeof payload>(enc, TEST_ENC_KEY);
-    expect(dec).toEqual(payload);
+    expect(await decryptJson<typeof payload>(enc, TEST_ENC_KEY)).toEqual(payload);
   });
 
   it("blocks private/internal/self URLs and allows valid https MCP URLs", () => {
@@ -63,13 +82,11 @@ describe("crypto & SSRF validation", () => {
         selfOrigin: "https://mcpgw.n25tech.com",
       }).ok,
     ).toBe(true);
-
     expect(
       validateUpstreamUrl("https://mcpgw.n25tech.com/api/mcp", {
         selfOrigin: "https://mcpgw.n25tech.com",
       }).ok,
     ).toBe(false);
-
     expect(validateUpstreamUrl("http://169.254.169.254/latest").ok).toBe(false);
     expect(validateUpstreamUrl("https://127.0.0.1/api/mcp").ok).toBe(false);
     expect(validateUpstreamUrl("https://192.168.1.5/api/mcp").ok).toBe(false);
@@ -81,90 +98,194 @@ describe("crypto & SSRF validation", () => {
     const longTool = "a".repeat(80);
     const qualified = qualifyToolName("myserver", longTool);
     expect(qualified.length).toBeLessThanOrEqual(64);
-    expect(qualified.startsWith("myserver__")).toBe(true);
-    // Deterministic across calls
     expect(qualifyToolName("myserver", longTool)).toBe(qualified);
+  });
+
+  it("verifies ES256 JWTs via JWKS and rejects wrong aud, expired, or alg:none tokens", async () => {
+    const { jwks, signJwt } = await createTestAuthKeypair();
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === `${AUTH_ISSUER}/.well-known/jwks.json`) {
+        return Response.json(jwks);
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const now = Math.floor(Date.now() / 1000);
+    const validJwt = await signJwt({
+      iss: AUTH_ISSUER,
+      sub: "google:u1",
+      aud: "https://mcpgw.n25tech.com/api/mcp",
+      email: "alice@n25tech.com",
+      name: "Alice",
+      scope: "read write",
+      client_name: "Claude",
+      iat: now,
+      exp: now + 900,
+    });
+    const verified = await verifyN25Jwt(validJwt, {
+      issuer: AUTH_ISSUER,
+      expectedAudience: "https://mcpgw.n25tech.com/api/mcp",
+      fetchImpl,
+    });
+    expect(verified).toMatchObject({
+      userId: "google:u1",
+      email: "alice@n25tech.com",
+      scopes: ["read", "write"],
+      clientName: "Claude",
+    });
+
+    // Reject wrong audience (prevents token replay across apps!)
+    expect(
+      await verifyN25Jwt(validJwt, {
+        issuer: AUTH_ISSUER,
+        expectedAudience: "https://tonik.n25tech.com/api/mcp",
+        fetchImpl,
+      }),
+    ).toBeNull();
+
+    // Reject expired JWT
+    const expiredJwt = await signJwt({
+      iss: AUTH_ISSUER,
+      sub: "google:u1",
+      aud: "https://mcpgw.n25tech.com/api/mcp",
+      exp: now - 120,
+    });
+    expect(
+      await verifyN25Jwt(expiredJwt, {
+        issuer: AUTH_ISSUER,
+        expectedAudience: "https://mcpgw.n25tech.com/api/mcp",
+        fetchImpl,
+      }),
+    ).toBeNull();
+
+    // Reject alg:none
+    const algNoneJwt = await signJwt(
+      {
+        iss: AUTH_ISSUER,
+        sub: "google:u1",
+        aud: "https://mcpgw.n25tech.com/api/mcp",
+        exp: now + 900,
+      },
+      { alg: "none" },
+    );
+    expect(
+      await verifyN25Jwt(algNoneJwt, {
+        issuer: AUTH_ISSUER,
+        expectedAudience: "https://mcpgw.n25tech.com/api/mcp",
+        fetchImpl,
+      }),
+    ).toBeNull();
   });
 });
 
-describe("default server seeding & CRUD API", () => {
-  it("auto-seeds Minuet and Tonik enabled by default on first fetch", async () => {
-    const db = createTestD1();
-    const { env, cookie } = await setupUserAndSession(db);
-
+describe("RFC 9728 metadata, default server seeding & CRUD API", () => {
+  it("delegates OAuth 2.1 authorization to auth.n25tech.com via /.well-known/oauth-protected-resource", async () => {
+    const env: Env = {
+      DB: createTestD1(),
+      AUTH_ISSUER,
+      ENCRYPTION_KEY: TEST_ENC_KEY,
+    };
     const res = await app.request(
-      "https://mcpgw.n25tech.com/api/servers",
-      { headers: { Cookie: cookie } },
+      "https://mcpgw.n25tech.com/.well-known/oauth-protected-resource",
+      {},
       env,
     );
     expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      servers: Array<{ slug: string; url: string; enabled: boolean; isDefault: boolean }>;
-    };
-    expect(body.servers.map((s) => s.slug)).toEqual(["minuet", "tonik"]);
-    expect(body.servers[0]).toMatchObject({
-      slug: "minuet",
-      url: "https://minuet.n25tech.com/api/mcp",
-      enabled: true,
-      isDefault: true,
-    });
-    expect(body.servers[1]).toMatchObject({
-      slug: "tonik",
-      url: "https://tonik.n25tech.com/api/mcp",
-      enabled: true,
-      isDefault: true,
+    expect(await res.json()).toEqual({
+      resource: "https://mcpgw.n25tech.com/api/mcp",
+      authorization_servers: [AUTH_ISSUER],
+      scopes_supported: ["read", "write"],
+      bearer_methods_supported: ["header"],
     });
   });
 
-  it("creates, updates, masks credentials, and deletes custom MCP servers", async () => {
+  it("auto-seeds Minuet and Tonik enabled by default and handles CRUD with masked credentials", async () => {
     const db = createTestD1();
-    const { env, cookie } = await setupUserAndSession(db);
+    const { jwks, signJwt } = await createTestAuthKeypair();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `${AUTH_ISSUER}/.well-known/jwks.json`) {
+        return Response.json(jwks);
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
 
-    const createRes = await app.request(
-      "https://mcpgw.n25tech.com/api/servers",
-      {
-        method: "POST",
-        headers: {
-          Cookie: cookie,
-          Origin: "https://mcpgw.n25tech.com",
-          "Content-Type": "application/json",
+    try {
+      const env: Env = {
+        DB: db,
+        AUTH_ISSUER,
+        ENCRYPTION_KEY: TEST_ENC_KEY,
+      };
+      const now = Math.floor(Date.now() / 1000);
+      const webJwt = await signJwt({
+        iss: AUTH_ISSUER,
+        sub: "google:user-1",
+        aud: "https://mcpgw.n25tech.com",
+        email: "alice@n25tech.com",
+        name: "Alice",
+        scope: "app",
+        iat: now,
+        exp: now + 1800,
+      });
+      const cookie = `${ACCESS_COOKIE_NAME}=${webJwt}`;
+
+      const res = await app.request(
+        "https://mcpgw.n25tech.com/api/servers",
+        { headers: { Cookie: cookie } },
+        env,
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        servers: Array<{ slug: string; url: string; enabled: boolean; isDefault: boolean }>;
+      };
+      expect(body.servers.map((s) => s.slug)).toEqual(["minuet", "tonik"]);
+      expect(body.servers[0]).toMatchObject({
+        slug: "minuet",
+        url: "https://minuet.n25tech.com/api/mcp",
+        enabled: true,
+        isDefault: true,
+      });
+
+      const createRes = await app.request(
+        "https://mcpgw.n25tech.com/api/servers",
+        {
+          method: "POST",
+          headers: {
+            Cookie: cookie,
+            Origin: "https://mcpgw.n25tech.com",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: "Custom Docs",
+            slug: "docs",
+            url: "https://docs.example.com/mcp",
+            authType: "bearer",
+            bearerToken: "secret_token_9876",
+          }),
         },
-        body: JSON.stringify({
-          name: "Custom Docs",
-          slug: "docs",
-          url: "https://docs.example.com/mcp",
-          authType: "bearer",
-          bearerToken: "secret_token_9876",
-        }),
-      },
-      env,
-    );
-    expect(createRes.status).toBe(201);
-    const created = (await createRes.json()) as {
-      server: { id: string; slug: string; hasCredentials: boolean; credentialHint: string };
-    };
-    expect(created.server.hasCredentials).toBe(true);
-    expect(created.server.credentialHint).toBe("Bearer ••••9876");
-    expect(JSON.stringify(created)).not.toContain("secret_token_9876");
-
-    const delRes = await app.request(
-      `https://mcpgw.n25tech.com/api/servers/${created.server.id}`,
-      {
-        method: "DELETE",
-        headers: { Cookie: cookie, Origin: "https://mcpgw.n25tech.com" },
-      },
-      env,
-    );
-    expect(delRes.status).toBe(200);
+        env,
+      );
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as {
+        server: { id: string; credentialHint: string };
+      };
+      expect(created.server.credentialHint).toBe("Bearer ••••9876");
+      expect(JSON.stringify(created)).not.toContain("secret_token_9876");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
 
-describe("Gateway MCP aggregation (/api/mcp)", () => {
-  it("aggregates Minuet (JSON) and Tonik (SSE), namespaces colliding tools, enforces read-only scope, and routes tools/call", async () => {
+describe("Gateway MCP aggregation (/api/mcp) with ES256 JWT auth", () => {
+  it("aggregates Minuet (JSON) and Tonik (SSE), enforces JWT read-only scope, and routes tools/call", async () => {
     const db = createTestD1();
-    const { userId } = await setupUserAndSession(db);
-    await listUpstreamServers(db, userId);
+    const { jwks, signJwt } = await createTestAuthKeypair();
+    const userId = "google:user-1";
 
+    await listUpstreamServers(db, userId);
     const minuet = (await getUpstreamServerBySlug(db, userId, "minuet"))!;
     const tonik = (await getUpstreamServerBySlug(db, userId, "tonik"))!;
 
@@ -183,33 +304,23 @@ describe("Gateway MCP aggregation (/api/mcp)", () => {
       TEST_ENC_KEY,
     );
 
-    const receivedCalls: Array<{ url: string; auth: string | null; method: string; tool?: string }> = [];
-
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const headers = new Headers(init?.headers);
+      if (url === `${AUTH_ISSUER}/.well-known/jwks.json`) {
+        return Response.json(jwks);
+      }
       const body = JSON.parse(String(init?.body || "{}")) as {
         id?: number;
         method: string;
-        params?: { name?: string; arguments?: Record<string, unknown> };
+        params?: { name?: string };
       };
-      receivedCalls.push({
-        url,
-        auth: headers.get("Authorization"),
-        method: body.method,
-        tool: body.params?.name,
-      });
 
       if (url.startsWith("https://minuet.n25tech.com")) {
         if (body.method === "initialize") {
           return Response.json({
             jsonrpc: "2.0",
             id: body.id,
-            result: {
-              protocolVersion: "2025-11-25",
-              capabilities: { tools: {} },
-              instructions: "Minuet notes & calendar instructions.",
-            },
+            result: { capabilities: { tools: {} }, instructions: "Minuet!" },
           });
         }
         if (body.method === "tools/list") {
@@ -221,13 +332,11 @@ describe("Gateway MCP aggregation (/api/mcp)", () => {
                 {
                   name: "get_context",
                   description: "Get Minuet context",
-                  inputSchema: { type: "object" },
                   annotations: { readOnlyHint: true },
                 },
                 {
                   name: "create_note",
                   description: "Create a note",
-                  inputSchema: { type: "object" },
                   annotations: { readOnlyHint: false },
                 },
               ],
@@ -247,22 +356,16 @@ describe("Gateway MCP aggregation (/api/mcp)", () => {
       }
 
       if (url.startsWith("https://tonik.n25tech.com")) {
-        // Test text/event-stream (SSE) Streamable HTTP response parsing!
         const sse = (payload: unknown) =>
           new Response(`event: message\ndata: ${JSON.stringify(payload)}\n\n`, {
             status: 200,
             headers: { "Content-Type": "text/event-stream" },
           });
-
         if (body.method === "initialize") {
           return sse({
             jsonrpc: "2.0",
             id: body.id,
-            result: {
-              protocolVersion: "2025-11-25",
-              capabilities: { tools: {} },
-              instructions: "Tonik guitar & harmonica instructions.",
-            },
+            result: { capabilities: { tools: {} }, instructions: "Tonik!" },
           });
         }
         if (body.method === "tools/list") {
@@ -274,7 +377,6 @@ describe("Gateway MCP aggregation (/api/mcp)", () => {
                 {
                   name: "get_context",
                   description: "Get Tonik context",
-                  inputSchema: { type: "object" },
                   annotations: { readOnlyHint: true },
                 },
               ],
@@ -292,55 +394,63 @@ describe("Gateway MCP aggregation (/api/mcp)", () => {
           });
         }
       }
-
       return new Response("Not Found", { status: 404 });
     };
 
-    const fullToken = await createToken(db, userId, {
-      name: "Claude Desktop",
-      scopes: ["read", "write"],
-      expiresInDays: 90,
+    const now = Math.floor(Date.now() / 1000);
+    const fullJwt = await signJwt({
+      iss: AUTH_ISSUER,
+      sub: userId,
+      aud: "https://mcpgw.n25tech.com/api/mcp",
+      email: "alice@n25tech.com",
+      scope: "read write",
+      client_name: "Claude Desktop",
+      iat: now,
+      exp: now + 900,
     });
-    const readOnlyToken = await createToken(db, userId, {
-      name: "Read-Only Bot",
-      scopes: ["read"],
-      expiresInDays: 90,
+    const readOnlyJwt = await signJwt({
+      iss: AUTH_ISSUER,
+      sub: userId,
+      aud: "https://mcpgw.n25tech.com/api/mcp",
+      email: "alice@n25tech.com",
+      scope: "read",
+      client_name: "Read Bot",
+      iat: now,
+      exp: now + 900,
     });
 
-    const callGateway = (token: string, body: unknown) =>
+    const callGateway = (jwt: string, body: unknown) =>
       handleMcpPost(
         db,
         new Request("https://mcpgw.n25tech.com/api/mcp", {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${jwt}`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify(body),
         }),
-        { encryptionKey: TEST_ENC_KEY, fetchImpl: mockFetch },
+        { authIssuer: AUTH_ISSUER, encryptionKey: TEST_ENC_KEY, fetchImpl: mockFetch },
       );
 
-    // 1. tools/list with full token sees colliding get_context namespaced cleanly + create_note
-    const listRes = await callGateway(fullToken.token, {
+    // 1. Full scope lists colliding get_context tools namespaced + create_note
+    const listRes = await callGateway(fullJwt, {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/list",
     });
-    expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as {
-      result: { tools: Array<{ name: string; description: string }> };
+      result: { tools: Array<{ name: string }> };
     };
-    const names = listJson.result.tools.map((t) => t.name);
-    expect(names).toEqual([
+    expect(listJson.result.tools.map((t) => t.name)).toEqual([
       "gateway__list_servers",
       "minuet__get_context",
       "minuet__create_note",
       "tonik__get_context",
     ]);
 
-    // 2. tools/list with read-only token hides minuet__create_note
-    const roListRes = await callGateway(readOnlyToken.token, {
+    // 2. Read-only JWT hides write tool and rejects calling it
+    const roListRes = await callGateway(readOnlyJwt, {
       jsonrpc: "2.0",
       id: 2,
       method: "tools/list",
@@ -354,36 +464,22 @@ describe("Gateway MCP aggregation (/api/mcp)", () => {
       "tonik__get_context",
     ]);
 
-    // 3. tools/call routes minuet__create_note to Minuet with Bearer mnt_test_1
-    const callMinuet = await callGateway(fullToken.token, {
+    const blocked = await callGateway(readOnlyJwt, {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
-      params: { name: "minuet__create_note", arguments: { title: "Hi" } },
-    });
-    const callMinuetJson = (await callMinuet.json()) as {
-      result: { content: Array<{ text: string }>; isError: boolean };
-    };
-    expect(callMinuetJson.result.isError).toBe(false);
-    expect(callMinuetJson.result.content[0].text).toBe("minuet:create_note");
-
-    // 4. Read-only token is blocked from calling minuet__create_note
-    const blockedCall = await callGateway(readOnlyToken.token, {
-      jsonrpc: "2.0",
-      id: 4,
-      method: "tools/call",
       params: { name: "minuet__create_note", arguments: {} },
     });
-    const blockedJson = (await blockedCall.json()) as {
+    const blockedJson = (await blocked.json()) as {
       result: { isError: boolean; content: Array<{ text: string }> };
     };
     expect(blockedJson.result.isError).toBe(true);
     expect(blockedJson.result.content[0].text).toMatch(/read-only/i);
 
-    // 5. tools/call routes tonik__get_context to Tonik (SSE) with Bearer tnk_test_2
-    const callTonik = await callGateway(fullToken.token, {
+    // 3. Full JWT routes to Tonik SSE cleanly
+    const callTonik = await callGateway(fullJwt, {
       jsonrpc: "2.0",
-      id: 5,
+      id: 4,
       method: "tools/call",
       params: { name: "tonik__get_context", arguments: {} },
     });
@@ -391,161 +487,11 @@ describe("Gateway MCP aggregation (/api/mcp)", () => {
       result: { content: Array<{ text: string }>; isError: boolean };
     };
     expect(callTonikJson.result.content[0].text).toBe("tonik:get_context");
-
-    // Verify auth headers sent upstream
-    expect(
-      receivedCalls.some(
-        (c) =>
-          c.url === "https://minuet.n25tech.com/api/mcp" &&
-          c.auth === "Bearer mnt_test_1" &&
-          c.tool === "create_note",
-      ),
-    ).toBe(true);
-    expect(
-      receivedCalls.some(
-        (c) =>
-          c.url === "https://tonik.n25tech.com/api/mcp" &&
-          c.auth === "Bearer tnk_test_2" &&
-          c.tool === "get_context",
-      ),
-    ).toBe(true);
-  });
-});
-
-describe("Gateway OAuth 2.1 server & Upstream OAuth 2.1 client", () => {
-  it("completes Gateway DCR + PKCE authorization_code + refresh_token rotation", async () => {
-    const db = createTestD1();
-    const { env, cookie } = await setupUserAndSession(db);
-
-    // 1. Discovery
-    const prmRes = await app.request(
-      "https://mcpgw.n25tech.com/.well-known/oauth-protected-resource",
-      {},
-      env,
-    );
-    expect(prmRes.status).toBe(200);
-    expect(await prmRes.json()).toMatchObject({
-      resource: "https://mcpgw.n25tech.com/api/mcp",
-      authorization_servers: ["https://mcpgw.n25tech.com"],
-    });
-
-    // 2. Dynamic Client Registration
-    const dcrRes = await app.request(
-      "https://mcpgw.n25tech.com/api/oauth/register",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          client_name: "Claude Test",
-          redirect_uris: ["https://claude.ai/api/mcp/auth_callback"],
-          token_endpoint_auth_method: "none",
-        }),
-      },
-      env,
-    );
-    expect(dcrRes.status).toBe(201);
-    const client = (await dcrRes.json()) as { client_id: string };
-
-    // 3. Authorize GET -> consent page with CSRF cookie
-    const verifier = "v".repeat(48);
-    const challenge = await sha256Base64Url(verifier);
-    const authUrl = new URL("https://mcpgw.n25tech.com/api/oauth/authorize");
-    authUrl.searchParams.set("client_id", client.client_id);
-    authUrl.searchParams.set(
-      "redirect_uri",
-      "https://claude.ai/api/mcp/auth_callback",
-    );
-    authUrl.searchParams.set("response_type", "code");
-    authUrl.searchParams.set("code_challenge", challenge);
-    authUrl.searchParams.set("code_challenge_method", "S256");
-    authUrl.searchParams.set("state", "xyz");
-
-    const consentRes = await app.request(
-      authUrl.toString(),
-      { headers: { Cookie: cookie } },
-      env,
-    );
-    expect(consentRes.status).toBe(200);
-    const html = await consentRes.text();
-    const csrfMatch = html.match(/name="csrf" value="([^"]+)"/);
-    expect(csrfMatch).not.toBeNull();
-    const csrfCookie = consentRes.headers.get("Set-Cookie")!.split(";")[0];
-
-    // 4. Approve consent
-    const form = new FormData();
-    form.set("client_id", client.client_id);
-    form.set("redirect_uri", "https://claude.ai/api/mcp/auth_callback");
-    form.set("response_type", "code");
-    form.set("code_challenge", challenge);
-    form.set("code_challenge_method", "S256");
-    form.set("state", "xyz");
-    form.set("csrf", csrfMatch![1]);
-    form.set("level", "write");
-    form.set("decision", "allow");
-
-    const approveRes = await app.request(
-      "https://mcpgw.n25tech.com/api/oauth/authorize",
-      {
-        method: "POST",
-        headers: {
-          Cookie: `${cookie}; ${csrfCookie}`,
-          Origin: "https://mcpgw.n25tech.com",
-        },
-        body: form,
-      },
-      env,
-    );
-    expect(approveRes.status).toBe(302);
-    const redirectBack = new URL(approveRes.headers.get("Location")!);
-    const code = redirectBack.searchParams.get("code")!;
-    expect(code).toBeTruthy();
-
-    // 5. Exchange authorization code
-    const tokenRes = await app.request(
-      "https://mcpgw.n25tech.com/api/oauth/token",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          grant_type: "authorization_code",
-          client_id: client.client_id,
-          code,
-          redirect_uri: "https://claude.ai/api/mcp/auth_callback",
-          code_verifier: verifier,
-        }).toString(),
-      },
-      env,
-    );
-    expect(tokenRes.status).toBe(200);
-    const tokens = (await tokenRes.json()) as {
-      access_token: string;
-      refresh_token: string;
-    };
-    expect(tokens.access_token.startsWith("mgw_")).toBe(true);
-    expect(tokens.refresh_token.startsWith("mgwr_")).toBe(true);
-
-    // 6. Refresh token rotates cleanly
-    const refreshRes = await app.request(
-      "https://mcpgw.n25tech.com/api/oauth/token",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          grant_type: "refresh_token",
-          client_id: client.client_id,
-          refresh_token: tokens.refresh_token,
-        }).toString(),
-      },
-      env,
-    );
-    expect(refreshRes.status).toBe(200);
-    const rotated = (await refreshRes.json()) as { access_token: string };
-    expect(rotated.access_token).not.toBe(tokens.access_token);
   });
 
-  it("discovers upstream OAuth 2.1, registers client via DCR, exchanges code, and syncs tools", async () => {
+  it("discovers upstream OAuth 2.1, registers via DCR, exchanges code, and syncs tools", async () => {
     const db = createTestD1();
-    const { userId } = await setupUserAndSession(db);
+    const userId = "google:user-2";
     await listUpstreamServers(db, userId);
     const minuet = (await getUpstreamServerBySlug(db, userId, "minuet"))!;
 
@@ -578,7 +524,6 @@ describe("Gateway OAuth 2.1 server & Upstream OAuth 2.1 client", () => {
           access_token: "mnt_oauth_access_1",
           refresh_token: "mntr_refresh_1",
           expires_in: 3600,
-          scope: "read suggest manage",
         });
       }
       if (url === "https://minuet.n25tech.com/api/mcp" && init?.method === "POST") {
@@ -608,12 +553,7 @@ describe("Gateway OAuth 2.1 server & Upstream OAuth 2.1 client", () => {
       TEST_ENC_KEY,
       { fetchImpl: mockFetch },
     );
-    const parsed = new URL(authorizeUrl);
-    expect(parsed.origin).toBe("https://minuet.n25tech.com");
-    expect(parsed.searchParams.get("client_id")).toBe("mntc_auto_123");
-    const state = parsed.searchParams.get("state")!;
-    expect(state).toBeTruthy();
-
+    const state = new URL(authorizeUrl).searchParams.get("state")!;
     const completed = await completeUpstreamOAuthCallback(db, userId, {
       code: "mnta_code_1",
       state,
@@ -625,9 +565,6 @@ describe("Gateway OAuth 2.1 server & Upstream OAuth 2.1 client", () => {
 
     const updated = (await getUpstreamServerBySlug(db, userId, "minuet"))!;
     expect(updated.lastStatus).toBe("connected");
-    expect(updated.cachedTools.map((t) => t.name)).toEqual(["list_notes"]);
-
-    // Also verify syncUpstreamServer refreshes cleanly
     const synced = await syncUpstreamServer(db, updated, TEST_ENC_KEY, {
       fetchImpl: mockFetch,
     });

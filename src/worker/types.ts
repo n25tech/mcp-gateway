@@ -26,7 +26,10 @@ export interface Env {
   WRITE_LIMITER?: RateLimitLike;
   MCP_LIMITER?: RateLimitLike;
   APP_HOST?: string;
-  GOOGLE_CLIENT_ID?: string;
-  GOOGLE_CLIENT_SECRET?: string;
+  /** Centralized auth.n25tech.com issuer URL (default: https://auth.n25tech.com) */
+  AUTH_ISSUER?: string;
+  /** First-party OAuth client ID registered on auth.n25tech.com (default: mcpgw-web) */
+  AUTH_CLIENT_ID?: string;
+  /** Secret used to encrypt upstream MCP credentials at rest (AES-256-GCM) */
   ENCRYPTION_KEY?: string;
 }

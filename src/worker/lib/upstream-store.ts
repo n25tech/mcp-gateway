@@ -213,14 +213,23 @@ export async function toPublicServer(
 }
 
 /**
- * Seeds default MCP servers (Minuet and Tonik) the first time a user accesses the gateway.
+ * Ensures the user profile row exists and seeds default MCP servers (Minuet and Tonik)
+ * the first time a user accesses the gateway (either via Web UI or direct MCP JWT).
  */
 export async function ensureDefaultServersSeeded(
   db: D1DatabaseLike,
   userId: string,
 ): Promise<void> {
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO user_profiles (user_id, defaults_seeded, created_at)
+       VALUES (?, 0, ?)`,
+    )
+    .bind(userId, Date.now())
+    .run();
+
   const userRow = await db
-    .prepare("SELECT defaults_seeded FROM users WHERE id = ?")
+    .prepare("SELECT defaults_seeded FROM user_profiles WHERE user_id = ?")
     .bind(userId)
     .first<{ defaults_seeded: number }>();
 
@@ -228,7 +237,7 @@ export async function ensureDefaultServersSeeded(
 
   await insertMissingDefaults(db, userId);
   await db
-    .prepare("UPDATE users SET defaults_seeded = 1 WHERE id = ?")
+    .prepare("UPDATE user_profiles SET defaults_seeded = 1 WHERE user_id = ?")
     .bind(userId)
     .run();
 }

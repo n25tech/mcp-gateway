@@ -1,6 +1,6 @@
-import type { McpTool } from "../../shared/types";
+import type { McpTool, TokenScope } from "../../shared/types";
 import type { D1DatabaseLike } from "../types";
-import { authenticateToken, type AuthenticatedToken } from "./tokens";
+import { verifyN25Jwt } from "./jwt-verify";
 import {
   callUpstreamMethod,
   syncUpstreamServer,
@@ -34,6 +34,12 @@ const SERVER_INFO = {
   version: "1.0.0",
 };
 
+interface AuthenticatedMcpCaller {
+  userId: string;
+  name: string;
+  scopes: TokenScope[];
+}
+
 interface JsonRpcMessage {
   jsonrpc?: unknown;
   id?: string | number | null;
@@ -66,7 +72,7 @@ export function mcpUnauthorizedResponse(request?: Request): Response {
     rpcError(
       null,
       -32001,
-      "A valid MCP Gateway access token is required. Connect via OAuth or create a token at https://mcpgw.n25tech.com.",
+      "A valid OAuth 2.1 access token from auth.n25tech.com is required.",
     ),
     {
       status: 401,
@@ -75,8 +81,38 @@ export function mcpUnauthorizedResponse(request?: Request): Response {
   );
 }
 
+async function authenticateMcpBearerJwt(
+  request: Request,
+  {
+    authIssuer,
+    fetchImpl = fetch,
+  }: { authIssuer: string; fetchImpl?: typeof fetch },
+): Promise<AuthenticatedMcpCaller | null> {
+  const header = request.headers.get("Authorization") || "";
+  const bearer = header.match(/^Bearer\s+(\S+)$/i);
+  if (!bearer) return null;
+
+  const origin = new URL(request.url).origin;
+  const verified = await verifyN25Jwt(bearer[1], {
+    issuer: authIssuer,
+    expectedAudience: `${origin}/api/mcp`,
+    fetchImpl,
+  });
+  if (!verified) return null;
+
+  const scopes = verified.scopes.filter(
+    (s): s is TokenScope => s === "read" || s === "write",
+  );
+  if (!scopes.includes("read")) return null;
+
+  return {
+    userId: verified.userId,
+    name: verified.clientName || verified.email || "AI Assistant",
+    scopes,
+  };
+}
+
 function shortStableHash(input: string): string {
-  // Deterministic 8-hex FNV-1a hash for truncating >64-char tool names
   let hash = 0x811c9dc5;
   for (let i = 0; i < input.length; i++) {
     hash ^= input.charCodeAt(i);
@@ -85,10 +121,6 @@ function shortStableHash(input: string): string {
   return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
-/**
- * Produces a collision-free, MCP/OpenAI/Claude-compatible tool name <= 64 chars:
- * "<slug>__<sanitizedToolName>" (with deterministic hash suffix only if > 64 chars).
- */
 export function qualifyToolName(slug: string, toolName: string): string {
   const safeTool = toolName.replace(/[^a-zA-Z0-9_-]/g, "_");
   const candidate = `${slug}__${safeTool}`;
@@ -118,7 +150,7 @@ const GATEWAY_STATUS_TOOL: McpTool = {
 
 function canCallToolWithScopes(
   tool: McpTool | undefined,
-  scopes: AuthenticatedToken["scopes"],
+  scopes: TokenScope[],
 ): boolean {
   if (scopes.includes("write")) return true;
   return Boolean(tool?.annotations?.readOnlyHint === true);
@@ -143,7 +175,7 @@ function buildGatewayInstructions(servers: UpstreamServerRecord[]): string {
 
 interface GatewayContext {
   db: D1DatabaseLike;
-  auth: AuthenticatedToken;
+  auth: AuthenticatedMcpCaller;
   encryptionKey: string | undefined;
   allowLocalhost: boolean;
   fetchImpl: typeof fetch;
@@ -194,7 +226,7 @@ async function getEnabledServersWithFreshTools(
 
 function buildAggregatedTools(
   servers: UpstreamServerRecord[],
-  scopes: AuthenticatedToken["scopes"],
+  scopes: TokenScope[],
 ): McpTool[] {
   const tools: McpTool[] = [GATEWAY_STATUS_TOOL];
 
@@ -293,7 +325,6 @@ async function handleToolCall(
     );
   }
 
-  // Resolve exact original tool name (handles truncated >64-char names too)
   const matchedTool = server.cachedTools.find(
     (t) => qualifyToolName(server.slug, t.name) === name || t.name === rawToolSuffix,
   );
@@ -308,7 +339,7 @@ async function handleToolCall(
 
   if (!canCallToolWithScopes(matchedTool, ctx.auth.scopes)) {
     return reply(
-      `Your gateway token only has read-only access and cannot invoke "${name}". Reconnect with All tools access in MCP Gateway.`,
+      `Your access token only has read-only scope and cannot invoke "${name}". Reconnect with All tools access via auth.n25tech.com.`,
       true,
     );
   }
@@ -401,12 +432,16 @@ async function handlePromptsGet(
 ) {
   const name = params && typeof params.name === "string" ? params.name : "";
   const sepIdx = name.indexOf("__");
-  if (sepIdx <= 0) throw new UpstreamRpcError("Prompt name must include <slug>__ prefix.", -32602);
+  if (sepIdx <= 0) {
+    throw new UpstreamRpcError("Prompt name must include <slug>__ prefix.", -32602);
+  }
   const slug = name.slice(0, sepIdx);
   const originalName = name.slice(sepIdx + 2);
   const servers = await listUpstreamServers(ctx.db, ctx.auth.userId);
   const server = servers.find((s) => s.slug === slug && s.enabled);
-  if (!server) throw new UpstreamRpcError(`Upstream server "${slug}" not found or disabled.`, -32602);
+  if (!server) {
+    throw new UpstreamRpcError(`Upstream server "${slug}" not found or disabled.`, -32602);
+  }
   return callUpstreamMethod(
     ctx.db,
     server,
@@ -459,7 +494,9 @@ async function handleResourcesRead(
   const originalUri = decodeURIComponent(match[2]);
   const servers = await listUpstreamServers(ctx.db, ctx.auth.userId);
   const server = servers.find((s) => s.slug === slug && s.enabled);
-  if (!server) throw new UpstreamRpcError(`Upstream server "${slug}" not found or disabled.`, -32602);
+  if (!server) {
+    throw new UpstreamRpcError(`Upstream server "${slug}" not found or disabled.`, -32602);
+  }
   return callUpstreamMethod(
     ctx.db,
     server,
@@ -544,16 +581,18 @@ export async function handleMcpPost(
   db: D1DatabaseLike,
   request: Request,
   {
+    authIssuer,
     encryptionKey,
     allowLocalhost = false,
     fetchImpl = fetch,
   }: {
+    authIssuer: string;
     encryptionKey: string | undefined;
     allowLocalhost?: boolean;
     fetchImpl?: typeof fetch;
   },
 ): Promise<Response> {
-  const auth = await authenticateToken(db, request);
+  const auth = await authenticateMcpBearerJwt(request, { authIssuer, fetchImpl });
   if (!auth) return mcpUnauthorizedResponse(request);
 
   const raw = await request.text();
@@ -610,10 +649,14 @@ export async function handleMcpPost(
 }
 
 export async function handleMcpGet(
-  db: D1DatabaseLike,
   request: Request,
+  {
+    authIssuer,
+    fetchImpl = fetch,
+  }: { authIssuer: string; fetchImpl?: typeof fetch },
 ): Promise<Response> {
-  if (!(await authenticateToken(db, request))) {
+  const auth = await authenticateMcpBearerJwt(request, { authIssuer, fetchImpl });
+  if (!auth) {
     return mcpUnauthorizedResponse(request);
   }
   return new Response(null, { status: 405, headers: { Allow: "POST" } });
