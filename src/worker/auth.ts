@@ -88,9 +88,10 @@ export function verifySameOrigin(req: Request): boolean {
   if (origin) return origin === reqOrigin;
   const secFetchSite = req.headers.get("Sec-Fetch-Site");
   if (secFetchSite) {
-    return secFetchSite === "same-origin" || secFetchSite === "none";
+    return secFetchSite === "same-origin";
   }
-  return true;
+  // Fail closed for cookie-authenticated requests missing Origin & Sec-Fetch-Site
+  return !req.headers.get("Cookie");
 }
 
 export function setAuthCookies(

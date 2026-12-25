@@ -76,15 +76,29 @@ describe("crypto, SSRF & ES256 JWT verification", () => {
     expect(await decryptJson<typeof payload>(enc, TEST_ENC_KEY)).toEqual(payload);
   });
 
-  it("blocks private/internal/self URLs and allows valid https MCP URLs", () => {
+  it("blocks private/internal/self/auth URLs, allows domains starting with fc/fd, and blocks IPv6 ULA", () => {
     expect(
       validateUpstreamUrl("https://minuet.n25tech.com/api/mcp", {
         selfOrigin: "https://mcpgw.n25tech.com",
       }).ok,
     ).toBe(true);
+    // Legitimate domain starting with "fd" must NOT be falsely flagged as IPv6 ULA
+    expect(validateUpstreamUrl("https://fd.io/api/mcp").ok).toBe(true);
+    expect(validateUpstreamUrl("https://fcloud.example.com/mcp").ok).toBe(true);
+    // Actual IPv6 ULA & link-local MUST be blocked
+    expect(validateUpstreamUrl("https://[fd00::1]/api/mcp").ok).toBe(false);
+    expect(validateUpstreamUrl("https://[fe80::1]/api/mcp").ok).toBe(false);
+    // Self and auth issuer blocked
     expect(
       validateUpstreamUrl("https://mcpgw.n25tech.com/api/mcp", {
         selfOrigin: "https://mcpgw.n25tech.com",
+        blockedOrigins: [AUTH_ISSUER],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateUpstreamUrl("https://auth.n25tech.com/oauth/token", {
+        selfOrigin: "https://mcpgw.n25tech.com",
+        blockedOrigins: [AUTH_ISSUER],
       }).ok,
     ).toBe(false);
     expect(validateUpstreamUrl("http://169.254.169.254/latest").ok).toBe(false);
@@ -570,5 +584,117 @@ describe("Gateway MCP aggregation (/api/mcp) with ES256 JWT auth", () => {
     });
     expect(synced.ok).toBe(true);
     expect(synced.tools).toHaveLength(1);
+  });
+
+  it("enforces JWKS refresh cooldown, redirect:error, 2MB response cap, reserved header blocking, security headers, and fail-closed CSRF", async () => {
+    const db = createTestD1();
+    const { jwks, signJwt } = await createTestAuthKeypair();
+    let jwksFetches = 0;
+
+    const jwksFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === `${AUTH_ISSUER}/.well-known/jwks.json`) {
+        jwksFetches++;
+        return Response.json(jwks);
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const now = Math.floor(Date.now() / 1000);
+    // 1. Unknown-kid flood must NOT refetch JWKS repeatedly within cooldown window
+    for (let i = 0; i < 5; i++) {
+      const bogus = await signJwt(
+        {
+          iss: AUTH_ISSUER,
+          sub: "google:u1",
+          aud: "https://mcpgw.n25tech.com/api/mcp",
+          exp: now + 600,
+        },
+        { kid: `unknown-${i}` },
+      );
+      expect(
+        await verifyN25Jwt(bogus, {
+          issuer: AUTH_ISSUER,
+          expectedAudience: "https://mcpgw.n25tech.com/api/mcp",
+          fetchImpl: jwksFetch,
+        }),
+      ).toBeNull();
+    }
+    expect(jwksFetches).toBe(1);
+
+    // 2. Upstream fetch uses redirect: "error" and rejects >2MB payloads
+    await listUpstreamServers(db, "google:sec");
+    const minuet = (await getUpstreamServerBySlug(db, "google:sec", "minuet"))!;
+    let seenRedirectMode: RequestRedirect | undefined;
+    const hugeFetch: typeof fetch = async (_input, init) => {
+      seenRedirectMode = init?.redirect;
+      return new Response("x".repeat(2 * 1024 * 1024 + 100), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const syncRes = await syncUpstreamServer(db, minuet, TEST_ENC_KEY, {
+      fetchImpl: hugeFetch,
+    });
+    expect(seenRedirectMode).toBe("error");
+    expect(syncRes.ok).toBe(false);
+    expect(syncRes.error).toMatch(/2 MB/i);
+
+    // 3. Global security headers, fail-closed CSRF, and forbidden custom headers
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = jwksFetch;
+    try {
+      const env: Env = { DB: db, AUTH_ISSUER, ENCRYPTION_KEY: TEST_ENC_KEY };
+      const health = await app.request("https://mcpgw.n25tech.com/api/health", {}, env);
+      expect(health.headers.get("X-Frame-Options")).toBe("DENY");
+      expect(health.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(health.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+
+      const webJwt = await signJwt({
+        iss: AUTH_ISSUER,
+        sub: "google:sec",
+        aud: "https://mcpgw.n25tech.com",
+        email: "sec@n25tech.com",
+        scope: "app",
+        iat: now,
+        exp: now + 900,
+      });
+      const cookie = `${ACCESS_COOKIE_NAME}=${webJwt}`;
+
+      // Missing Origin & Sec-Fetch-Site with Cookie -> 403
+      const csrfRes = await app.request(
+        "https://mcpgw.n25tech.com/api/servers",
+        {
+          method: "POST",
+          headers: { Cookie: cookie, "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "Test", url: "https://example.com/mcp", authType: "none" }),
+        },
+        env,
+      );
+      expect(csrfRes.status).toBe(403);
+
+      // Reserved header (Host) -> 400
+      const badHeaderRes = await app.request(
+        "https://mcpgw.n25tech.com/api/servers",
+        {
+          method: "POST",
+          headers: {
+            Cookie: cookie,
+            Origin: "https://mcpgw.n25tech.com",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: "Bad",
+            url: "https://example.com/mcp",
+            authType: "headers",
+            headers: { Host: "evil.internal" },
+          }),
+        },
+        env,
+      );
+      expect(badHeaderRes.status).toBe(400);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
