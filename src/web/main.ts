@@ -120,10 +120,12 @@ async function init() {
   const connectedName = url.searchParams.get("oauth_connected");
   const oauthErr = url.searchParams.get("oauth_error");
   const authErr = url.searchParams.get("auth_error");
-  if (connectedName || oauthErr || authErr) {
+  const signedOut = url.searchParams.get("signed_out") === "1";
+  if (connectedName || oauthErr || authErr || signedOut) {
     url.searchParams.delete("oauth_connected");
     url.searchParams.delete("oauth_error");
     url.searchParams.delete("auth_error");
+    url.searchParams.delete("signed_out");
     window.history.replaceState({}, "", url.pathname + url.search);
   }
 
@@ -133,6 +135,10 @@ async function init() {
     state.user = me.user;
     if (me.authenticated) {
       await loadDashboardData();
+    } else if (!authErr && !signedOut) {
+      // Automatically start PKCE SSO via auth.n25tech.com (0 clicks if already signed in there)
+      window.location.replace("/api/auth/login");
+      return;
     }
   } catch (err) {
     showToast(
@@ -610,6 +616,7 @@ function bindEvents() {
     state.user = null;
     state.servers = [];
     state.logs = [];
+    window.history.replaceState({}, "", "/?signed_out=1");
     render();
   });
 
