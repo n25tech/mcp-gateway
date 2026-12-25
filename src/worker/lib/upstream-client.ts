@@ -21,8 +21,41 @@ import { validateUpstreamUrl } from "./url-safety";
 
 const MCP_PROTOCOL_VERSION = "2025-11-25";
 const UPSTREAM_TIMEOUT_MS = 12_000;
+const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB response cap
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const TOKEN_REFRESH_SKEW_MS = 60 * 1000;
+
+async function readTextCapped(
+  res: Response,
+  maxBytes = MAX_UPSTREAM_RESPONSE_BYTES,
+): Promise<string> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new UpstreamRpcError("Upstream MCP response exceeded 2 MB size limit.");
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new UpstreamRpcError("Upstream MCP response exceeded 2 MB size limit.");
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+}
 
 export class UpstreamAuthError extends Error {
   status: number;
@@ -76,7 +109,7 @@ async function parseMcpResponse(
   expectedId: string | number,
 ): Promise<JsonRpcResponse> {
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
-  const text = await res.text();
+  const text = await readTextCapped(res, MAX_UPSTREAM_RESPONSE_BYTES);
   if (!text.trim()) {
     throw new UpstreamRpcError("Upstream MCP server returned an empty response.");
   }
@@ -163,6 +196,7 @@ async function postJsonRpc(
 
   const res = await fetchImpl(url, {
     method: "POST",
+    redirect: "error",
     headers,
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(timeoutMs),
@@ -247,6 +281,7 @@ export async function refreshUpstreamOAuthToken(
 
   const res = await fetchImpl(checked.url.toString(), {
     method: "POST",
+    redirect: "error",
     headers,
     body: form.toString(),
     signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
@@ -561,17 +596,20 @@ function parseResourceMetadataFromHeader(header: string | null): string | null {
 async function fetchJsonSafe(
   url: string,
   allowLocalhost: boolean,
+  blockedOrigins: string[],
   fetchImpl: typeof fetch,
 ): Promise<Record<string, unknown> | null> {
-  const checked = validateUpstreamUrl(url, { allowLocalhost });
+  const checked = validateUpstreamUrl(url, { allowLocalhost, blockedOrigins });
   if (!checked.ok) return null;
   try {
     const res = await fetchImpl(checked.url.toString(), {
+      redirect: "error",
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
     if (!res.ok) return null;
-    const json = (await res.json()) as unknown;
+    const raw = await readTextCapped(res, 256 * 1024);
+    const json = JSON.parse(raw) as unknown;
     return json && typeof json === "object" && !Array.isArray(json)
       ? (json as Record<string, unknown>)
       : null;
@@ -582,7 +620,15 @@ async function fetchJsonSafe(
 
 export async function discoverUpstreamOAuth(
   serverUrl: string,
-  { allowLocalhost = false, fetchImpl = fetch } = {},
+  {
+    allowLocalhost = false,
+    blockedOrigins = [],
+    fetchImpl = fetch,
+  }: {
+    allowLocalhost?: boolean;
+    blockedOrigins?: string[];
+    fetchImpl?: typeof fetch;
+  } = {},
 ): Promise<DiscoveredOAuth> {
   const parsed = new URL(serverUrl);
   const origin = parsed.origin;
@@ -598,6 +644,7 @@ export async function discoverUpstreamOAuth(
   try {
     const probe = await fetchImpl(serverUrl, {
       method: "GET",
+      redirect: "error",
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(6000),
     });
@@ -611,7 +658,12 @@ export async function discoverUpstreamOAuth(
 
   let authServerOrigin = origin;
   for (const candidate of prmCandidates) {
-    const prm = await fetchJsonSafe(candidate, allowLocalhost, fetchImpl);
+    const prm = await fetchJsonSafe(
+      candidate,
+      allowLocalhost,
+      blockedOrigins,
+      fetchImpl,
+    );
     if (
       prm &&
       Array.isArray(prm.authorization_servers) &&
@@ -629,7 +681,12 @@ export async function discoverUpstreamOAuth(
   ];
   let meta: Record<string, unknown> | null = null;
   for (const candidate of asCandidates) {
-    meta = await fetchJsonSafe(candidate, allowLocalhost, fetchImpl);
+    meta = await fetchJsonSafe(
+      candidate,
+      allowLocalhost,
+      blockedOrigins,
+      fetchImpl,
+    );
     if (
       meta &&
       typeof meta.authorization_endpoint === "string" &&
@@ -651,8 +708,12 @@ export async function discoverUpstreamOAuth(
 
   const authCheck = validateUpstreamUrl(meta.authorization_endpoint, {
     allowLocalhost,
+    blockedOrigins,
   });
-  const tokenCheck = validateUpstreamUrl(meta.token_endpoint, { allowLocalhost });
+  const tokenCheck = validateUpstreamUrl(meta.token_endpoint, {
+    allowLocalhost,
+    blockedOrigins,
+  });
   if (!authCheck.ok || !tokenCheck.ok) {
     throw new Error("Upstream OAuth endpoints failed URL security validation.");
   }
@@ -682,10 +743,19 @@ export async function startUpstreamOAuthFlow(
   server: UpstreamServerRecord,
   gatewayOrigin: string,
   encryptionKey: string | undefined,
-  { allowLocalhost = false, fetchImpl = fetch } = {},
+  {
+    allowLocalhost = false,
+    blockedOrigins = [gatewayOrigin],
+    fetchImpl = fetch,
+  }: {
+    allowLocalhost?: boolean;
+    blockedOrigins?: string[];
+    fetchImpl?: typeof fetch;
+  } = {},
 ): Promise<{ authorizeUrl: string }> {
   const discovered = await discoverUpstreamOAuth(server.url, {
     allowLocalhost,
+    blockedOrigins,
     fetchImpl,
   });
   const redirectUri = `${gatewayOrigin}/api/servers/oauth/callback`;
@@ -704,6 +774,7 @@ export async function startUpstreamOAuthFlow(
     }
     const regCheck = validateUpstreamUrl(discovered.registrationEndpoint, {
       allowLocalhost,
+      blockedOrigins,
     });
     if (!regCheck.ok) {
       throw new Error("Upstream registration endpoint failed URL validation.");
@@ -718,6 +789,7 @@ export async function startUpstreamOAuthFlow(
 
     const regRes = await fetchImpl(regCheck.url.toString(), {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
@@ -901,6 +973,7 @@ export async function completeUpstreamOAuthCallback(
 
   const tokenRes = await fetchImpl(row.token_endpoint, {
     method: "POST",
+    redirect: "error",
     headers,
     body: form.toString(),
     signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),

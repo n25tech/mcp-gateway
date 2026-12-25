@@ -96,6 +96,17 @@ async function checkRateLimit(
   return res.success;
 }
 
+const FORBIDDEN_CUSTOM_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "upgrade",
+  "mcp-session-id",
+  "proxy-authorization",
+]);
+
 function parseHeadersInput(raw: unknown): Record<string, string> | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const out: Record<string, string> = {};
@@ -103,10 +114,34 @@ function parseHeadersInput(raw: unknown): Record<string, string> | null {
     const key = k.trim();
     if (!key || typeof v !== "string") return null;
     if (/[\r\n]/.test(key) || /[\r\n]/.test(v)) return null;
+    if (FORBIDDEN_CUSTOM_HEADERS.has(key.toLowerCase())) return null;
     out[key] = v;
   }
   return out;
 }
+
+const DEFAULT_SECURITY_HEADERS: Record<string, string> = {
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+};
+
+// === GLOBAL SECURITY HEADERS ===
+app.use("*", async (c, next) => {
+  await next();
+  const nextRes = new Response(c.res.body, c.res);
+  for (const [k, v] of Object.entries(DEFAULT_SECURITY_HEADERS)) {
+    if (!nextRes.headers.has(k)) nextRes.headers.set(k, v);
+  }
+  if (!nextRes.headers.has("Content-Security-Policy")) {
+    nextRes.headers.set(
+      "Content-Security-Policy",
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+    );
+  }
+  c.res = nextRes;
+});
 
 // === OPEN CORS FOR CROSS-ORIGIN MCP ENDPOINT ===
 app.use("/api/mcp", async (c, next) => {
@@ -347,6 +382,7 @@ app.post("/api/servers", async (c) => {
     typeof body.url === "string" ? body.url : "",
     {
       selfOrigin: origin,
+      blockedOrigins: [getAuthIssuer(c.env)],
       allowLocalhost: isLocalhostOrigin(c.req.url),
     },
   );
@@ -435,6 +471,9 @@ app.post("/api/servers/restore-defaults", async (c) => {
   }
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: "Not signed in" }, 401);
+  if (!(await checkRateLimit(c.env?.WRITE_LIMITER, `write:${user.id}`))) {
+    return c.json({ error: "Rate limit exceeded." }, 429);
+  }
 
   await listUpstreamServers(db, user.id);
   const added = await insertMissingDefaults(db, user.id);
@@ -517,6 +556,7 @@ app.put("/api/servers/:id", async (c) => {
   if (typeof body.url === "string") {
     const urlCheck = validateUpstreamUrl(body.url, {
       selfOrigin: new URL(c.req.url).origin,
+      blockedOrigins: [getAuthIssuer(c.env)],
       allowLocalhost: isLocalhostOrigin(c.req.url),
     });
     if (!urlCheck.ok) return c.json({ error: urlCheck.error }, 400);
@@ -616,6 +656,9 @@ app.delete("/api/servers/:id", async (c) => {
   }
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: "Not signed in" }, 401);
+  if (!(await checkRateLimit(c.env?.WRITE_LIMITER, `write:${user.id}`))) {
+    return c.json({ error: "Rate limit exceeded." }, 429);
+  }
 
   const deleted = await deleteUpstreamServer(db, user.id, c.req.param("id"));
   if (!deleted) return c.json({ error: "Server not found." }, 404);
@@ -630,6 +673,9 @@ app.post("/api/servers/:id/sync", async (c) => {
   }
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: "Not signed in" }, 401);
+  if (!(await checkRateLimit(c.env?.WRITE_LIMITER, `write:${user.id}`))) {
+    return c.json({ error: "Rate limit exceeded." }, 429);
+  }
 
   const server = await getUpstreamServerById(db, user.id, c.req.param("id"));
   if (!server) return c.json({ error: "Server not found." }, 404);
@@ -660,6 +706,9 @@ app.post("/api/servers/:id/oauth/start", async (c) => {
   }
   const user = await getAuthenticatedUser(c);
   if (!user) return c.json({ error: "Not signed in" }, 401);
+  if (!(await checkRateLimit(c.env?.WRITE_LIMITER, `write:${user.id}`))) {
+    return c.json({ error: "Rate limit exceeded." }, 429);
+  }
   if (!c.env?.ENCRYPTION_KEY) {
     return c.json(
       { error: "ENCRYPTION_KEY secret is not configured on this Worker." },
@@ -671,12 +720,16 @@ app.post("/api/servers/:id/oauth/start", async (c) => {
   if (!server) return c.json({ error: "Server not found." }, 404);
 
   try {
+    const gatewayOrigin = new URL(c.req.url).origin;
     const result = await startUpstreamOAuthFlow(
       db,
       server,
-      new URL(c.req.url).origin,
+      gatewayOrigin,
       c.env.ENCRYPTION_KEY,
-      { allowLocalhost: isLocalhostOrigin(c.req.url) },
+      {
+        allowLocalhost: isLocalhostOrigin(c.req.url),
+        blockedOrigins: [gatewayOrigin, getAuthIssuer(c.env)],
+      },
     );
     return c.json(result, 200, NO_STORE_HEADERS);
   } catch (error) {

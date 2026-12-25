@@ -28,6 +28,7 @@ interface JwksCacheEntry {
 }
 
 const JWKS_TTL_MS = 5 * 60 * 1000;
+const JWKS_MIN_REFRESH_INTERVAL_MS = 30 * 1000;
 const CLOCK_SKEW_SEC = 30;
 const jwksCache = new Map<string, JwksCacheEntry>();
 
@@ -69,9 +70,15 @@ async function getVerifyKey(
   const now = Date.now();
   const cached = jwksCache.get(normalizedIssuer);
 
-  if (!forceRefresh && cached && now - cached.fetchedAt < JWKS_TTL_MS) {
-    const found = cached.keys.get(kid);
-    if (found) return found;
+  if (cached) {
+    const age = now - cached.fetchedAt;
+    if (!forceRefresh && age < JWKS_TTL_MS) {
+      return cached.keys.get(kid) ?? null;
+    }
+    // Cooldown prevents unknown-kid floods from amplifying JWKS fetches
+    if (forceRefresh && age < JWKS_MIN_REFRESH_INTERVAL_MS) {
+      return cached.keys.get(kid) ?? null;
+    }
   }
 
   const res = await fetchImpl(`${normalizedIssuer}/.well-known/jwks.json`, {

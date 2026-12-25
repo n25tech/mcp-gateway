@@ -6,6 +6,8 @@ const PRIVATE_IPV4_PATTERNS = [
   /^192\.168\./,
   /^172\.(1[6-9]|2\d|3[01])\./,
   /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./,
+  /^198\.1[89]\./,
+  /^(22[4-9]|23\d|24\d|25[0-5])\./,
 ];
 
 const BLOCKED_HOSTNAMES = new Set([
@@ -17,31 +19,50 @@ const BLOCKED_HOSTNAMES = new Set([
 
 function isPrivateOrBlockedHost(hostname: string, allowLoopback: boolean): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (allowLoopback && (lower === "localhost" || lower === "127.0.0.1" || lower === "::1")) {
+  if (
+    allowLoopback &&
+    (lower === "localhost" || lower === "127.0.0.1" || lower === "::1")
+  ) {
     return false;
   }
   if (BLOCKED_HOSTNAMES.has(lower)) return true;
-  if (lower.endsWith(".local") || lower.endsWith(".internal") || lower.endsWith(".localhost")) {
+  if (
+    lower.endsWith(".local") ||
+    lower.endsWith(".internal") ||
+    lower.endsWith(".localhost")
+  ) {
     return true;
   }
   if (PRIVATE_IPV4_PATTERNS.some((re) => re.test(lower))) return true;
-  // IPv6 loopback, link-local, unique local, IPv4-mapped
-  if (
-    lower === "::1" ||
-    lower === "::" ||
-    lower.startsWith("fe80:") ||
-    lower.startsWith("fc") ||
-    lower.startsWith("fd") ||
-    lower.startsWith("::ffff:")
-  ) {
-    return true;
+
+  // Apply IPv6 private/loopback/link-local checks ONLY to IPv6 literals (must contain ":")
+  if (lower.includes(":")) {
+    if (
+      lower === "::1" ||
+      lower === "::" ||
+      lower === "0:0:0:0:0:0:0:1" ||
+      lower === "0:0:0:0:0:0:0:0" ||
+      lower.startsWith("fe8") ||
+      lower.startsWith("fe9") ||
+      lower.startsWith("fea") ||
+      lower.startsWith("feb") ||
+      lower.startsWith("fc") ||
+      lower.startsWith("fd") ||
+      lower.startsWith("::ffff:")
+    ) {
+      return true;
+    }
   }
   return false;
 }
 
 export function validateUpstreamUrl(
   rawUrl: string,
-  options: { selfOrigin?: string; allowLocalhost?: boolean } = {},
+  options: {
+    selfOrigin?: string;
+    blockedOrigins?: string[];
+    allowLocalhost?: boolean;
+  } = {},
 ): { ok: true; url: URL } | { ok: false; error: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2048) {
@@ -71,20 +92,27 @@ export function validateUpstreamUrl(
   }
 
   if (isPrivateOrBlockedHost(parsed.hostname, allowLoopback)) {
-    return { ok: false, error: "Private or internal network addresses are not allowed." };
+    return {
+      ok: false,
+      error: "Private or internal network addresses are not allowed.",
+    };
   }
 
-  if (options.selfOrigin) {
+  const blocked = [
+    ...(options.selfOrigin ? [options.selfOrigin] : []),
+    ...(options.blockedOrigins ?? []),
+  ];
+  for (const originStr of blocked) {
     try {
-      const selfUrl = new URL(options.selfOrigin);
-      if (parsed.origin === selfUrl.origin) {
+      const blockedUrl = new URL(originStr);
+      if (parsed.origin === blockedUrl.origin) {
         return {
           ok: false,
-          error: "Cannot configure MCP Gateway as an upstream of itself.",
+          error: `Cannot configure ${blockedUrl.hostname} as an upstream MCP target.`,
         };
       }
     } catch {
-      // ignore invalid selfOrigin
+      // ignore invalid origin strings
     }
   }
 
